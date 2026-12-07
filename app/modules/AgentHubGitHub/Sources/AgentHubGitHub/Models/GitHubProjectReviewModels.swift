@@ -66,6 +66,13 @@ public struct GitHubProjectPullRequest: Codable, Identifiable, Equatable, Sendab
   public let state: String
   public let projectStatus: String?
   public let projectPriority: String?
+  public let baseRefName: String?
+  public let headRefName: String?
+  /// Pull requests this one must merge after, read from the bodies on screen and from the
+  /// branch it is based on. Only open ones, plus merged ones whose deploy is still asked for.
+  public let dependencies: [GitHubPullRequestDependency]
+  /// Pull requests named as belonging with this one, without an order ("Companion: …").
+  public let relatedReferences: [String]
 
   public init(
     id: String,
@@ -79,7 +86,11 @@ public struct GitHubProjectPullRequest: Codable, Identifiable, Equatable, Sendab
     isDraft: Bool,
     state: String,
     projectStatus: String?,
-    projectPriority: String? = nil
+    projectPriority: String? = nil,
+    baseRefName: String? = nil,
+    headRefName: String? = nil,
+    dependencies: [GitHubPullRequestDependency] = [],
+    relatedReferences: [String] = []
   ) {
     self.id = id
     self.number = number
@@ -93,6 +104,40 @@ public struct GitHubProjectPullRequest: Codable, Identifiable, Equatable, Sendab
     self.state = state
     self.projectStatus = projectStatus
     self.projectPriority = projectPriority
+    self.baseRefName = baseRefName
+    self.headRefName = headRefName
+    self.dependencies = dependencies
+    self.relatedReferences = relatedReferences
+  }
+
+  func with(
+    dependencies: [GitHubPullRequestDependency], relatedReferences: [String]
+  ) -> GitHubProjectPullRequest {
+    GitHubProjectPullRequest(
+      id: id, number: number, title: title, url: url, repositoryName: repositoryName,
+      repositoryNameWithOwner: repositoryNameWithOwner, authorLogin: authorLogin,
+      updatedAt: updatedAt, isDraft: isDraft, state: state, projectStatus: projectStatus,
+      projectPriority: projectPriority, baseRefName: baseRefName, headRefName: headRefName,
+      dependencies: dependencies, relatedReferences: relatedReferences)
+  }
+
+  /// Lowercased `owner/repo#number`, the form dependencies use.
+
+  public var reference: String { "\(repositoryNameWithOwner)#\(number)".lowercased() }
+}
+
+public struct GitHubPullRequestDependency: Codable, Hashable, Sendable {
+  /// Lowercased `owner/repo#number`.
+  public let reference: String
+  /// The body asks for it to be deployed, not only merged.
+  public let waitsForDeploy: Bool
+  /// Merged already: only its deploy is left to check.
+  public let isMerged: Bool
+
+  public init(reference: String, waitsForDeploy: Bool = false, isMerged: Bool = false) {
+    self.reference = reference
+    self.waitsForDeploy = waitsForDeploy
+    self.isMerged = isMerged
   }
 }
 
