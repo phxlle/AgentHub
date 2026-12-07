@@ -95,6 +95,21 @@ struct SidebarSessionComparison<Item> {
   let review: Item
 }
 
+struct ScopedStatusGroupKey: Hashable {
+  let origin: SidebarSessionOrigin?
+  let category: StatusGroupCategory
+}
+
+struct ScopedProjectGroupKey: Hashable {
+  let origin: SidebarSessionOrigin?
+  let groupID: String
+}
+
+struct SidebarOriginSection<Item> {
+  let origin: SidebarSessionOrigin
+  let items: [Item]
+}
+
 enum SidebarSessionOrdering {
   static func requiresAttention(_ status: SessionStatus?) -> Bool {
     SidebarSessionAttention(status: status) != nil
@@ -327,6 +342,19 @@ enum SidebarSessionOrdering {
     return result
   }
 
+  static func originSections<Item>(
+    from items: [Item],
+    origin: (Item) -> SidebarSessionOrigin
+  ) -> [SidebarOriginSection<Item>] {
+    var grouped: [SidebarSessionOrigin: [Item]] = [:]
+    for item in items {
+      grouped[origin(item), default: []].append(item)
+    }
+    return SidebarSessionOrigin.allCases.map { sectionOrigin in
+      SidebarOriginSection(origin: sectionOrigin, items: grouped[sectionOrigin] ?? [])
+    }
+  }
+
   static func flattenedItems<Item>(
     from items: [Item],
     repositories: [SelectedRepository],
@@ -334,6 +362,52 @@ enum SidebarSessionOrdering {
     worktreeDisplayMode: WorktreeDisplayMode,
     collapsedProjectGroups: Set<String>,
     collapsedStatusGroups: Set<StatusGroupCategory>,
+    isAttentionSectionCollapsed: Bool,
+    isPinnedSectionCollapsed: Bool,
+    isPinned: (Item) -> Bool,
+    projectPath: (Item) -> String,
+    status: (Item) -> SessionStatus?,
+    timestamp: (Item) -> Date,
+    id: (Item) -> String,
+    manualOrder: (Item) -> Int? = { _ in nil }
+  ) -> [Item] {
+    flattenedItems(
+      from: items,
+      repositories: repositories,
+      groupMode: groupMode,
+      worktreeDisplayMode: worktreeDisplayMode,
+      splitByOrigin: false,
+      origin: { _ in .ownWork },
+      collapsedOriginGroups: [],
+      collapsedPinnedOrigins: [],
+      collapsedProjectGroups: collapsedProjectGroups,
+      collapsedStatusGroups: collapsedStatusGroups,
+      collapsedScopedProjectGroups: [],
+      collapsedScopedStatusGroups: [],
+      isAttentionSectionCollapsed: isAttentionSectionCollapsed,
+      isPinnedSectionCollapsed: isPinnedSectionCollapsed,
+      isPinned: isPinned,
+      projectPath: projectPath,
+      status: status,
+      timestamp: timestamp,
+      id: id,
+      manualOrder: manualOrder
+    )
+  }
+
+  static func flattenedItems<Item>(
+    from items: [Item],
+    repositories: [SelectedRepository],
+    groupMode: SidebarGroupMode,
+    worktreeDisplayMode: WorktreeDisplayMode,
+    splitByOrigin: Bool,
+    origin: (Item) -> SidebarSessionOrigin,
+    collapsedOriginGroups: Set<SidebarSessionOrigin> = [],
+    collapsedPinnedOrigins: Set<SidebarSessionOrigin> = [],
+    collapsedProjectGroups: Set<String> = [],
+    collapsedStatusGroups: Set<StatusGroupCategory> = [],
+    collapsedScopedProjectGroups: Set<ScopedProjectGroupKey> = [],
+    collapsedScopedStatusGroups: Set<ScopedStatusGroupKey> = [],
     isAttentionSectionCollapsed: Bool,
     isPinnedSectionCollapsed: Bool,
     isPinned: (Item) -> Bool,
@@ -357,10 +431,77 @@ enum SidebarSessionOrdering {
       result.append(contentsOf: attentionItems)
     }
 
-    if !isPinnedSectionCollapsed {
+    if splitByOrigin {
+      for section in originSections(from: ordinaryItems, origin: origin) {
+        guard !collapsedOriginGroups.contains(section.origin) else { continue }
+        appendGroupedItems(
+          from: section.items,
+          repositories: repositories,
+          groupMode: groupMode,
+          worktreeDisplayMode: worktreeDisplayMode,
+          isPinnedCollapsed: collapsedPinnedOrigins.contains(section.origin),
+          isProjectGroupCollapsed: { groupID in
+            collapsedScopedProjectGroups.contains(
+              ScopedProjectGroupKey(origin: section.origin, groupID: groupID)
+            )
+          },
+          isStatusGroupCollapsed: { category in
+            collapsedScopedStatusGroups.contains(
+              ScopedStatusGroupKey(origin: section.origin, category: category)
+            )
+          },
+          isPinned: isPinned,
+          projectPath: projectPath,
+          status: status,
+          timestamp: timestamp,
+          id: id,
+          manualOrder: manualOrder,
+          into: &result
+        )
+      }
+      return result
+    }
+
+    appendGroupedItems(
+      from: ordinaryItems,
+      repositories: repositories,
+      groupMode: groupMode,
+      worktreeDisplayMode: worktreeDisplayMode,
+      isPinnedCollapsed: isPinnedSectionCollapsed,
+      isProjectGroupCollapsed: { collapsedProjectGroups.contains($0) },
+      isStatusGroupCollapsed: { collapsedStatusGroups.contains($0) },
+      isPinned: isPinned,
+      projectPath: projectPath,
+      status: status,
+      timestamp: timestamp,
+      id: id,
+      manualOrder: manualOrder,
+      into: &result
+    )
+
+    return result
+  }
+
+  private static func appendGroupedItems<Item>(
+    from items: [Item],
+    repositories: [SelectedRepository],
+    groupMode: SidebarGroupMode,
+    worktreeDisplayMode: WorktreeDisplayMode,
+    isPinnedCollapsed: Bool,
+    isProjectGroupCollapsed: (String) -> Bool,
+    isStatusGroupCollapsed: (StatusGroupCategory) -> Bool,
+    isPinned: (Item) -> Bool,
+    projectPath: (Item) -> String,
+    status: (Item) -> SessionStatus?,
+    timestamp: (Item) -> Date,
+    id: (Item) -> String,
+    manualOrder: (Item) -> Int?,
+    into result: inout [Item]
+  ) {
+    if !isPinnedCollapsed {
       result.append(
         contentsOf: pinnedItems(
-          from: ordinaryItems,
+          from: items,
           isPinned: isPinned,
           timestamp: timestamp,
           id: id,
@@ -371,7 +512,7 @@ enum SidebarSessionOrdering {
     switch groupMode {
     case .repo:
       let groups = moduleGroups(
-        from: ordinaryItems,
+        from: items,
         repositories: repositories,
         worktreeDisplayMode: worktreeDisplayMode,
         isPinned: isPinned,
@@ -380,25 +521,23 @@ enum SidebarSessionOrdering {
         id: id
       )
 
-      for group in groups where !collapsedProjectGroups.contains(group.id) {
+      for group in groups where !isProjectGroupCollapsed(group.id) {
         result.append(contentsOf: group.items)
       }
 
     case .status:
       let groups = statusGroups(
-        from: ordinaryItems,
+        from: items,
         isPinned: isPinned,
         status: status,
         timestamp: timestamp,
         id: id
       )
 
-      for category in StatusGroupCategory.allCases where !collapsedStatusGroups.contains(category) {
+      for category in StatusGroupCategory.allCases where !isStatusGroupCollapsed(category) {
         result.append(contentsOf: groups[category] ?? [])
       }
     }
-
-    return result
   }
 
   /// Repositions one pinned row before or after the row under the pointer.

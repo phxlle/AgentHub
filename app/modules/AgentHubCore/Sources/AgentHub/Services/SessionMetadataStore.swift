@@ -39,6 +39,7 @@ public actor SessionMetadataStore: TerminalWorkspaceStoreProtocol, AgentWorkspac
     static let addSelectedFolderPaths = "v14_add_selected_folder_paths"
     static let createGitHubReviewSessions = "v15_create_github_review_sessions"
     static let addArchivedSessionIds = "v16_add_archived_session_ids"
+    static let addGitHubReviewSessionMetadata = "v19_add_github_review_session_metadata"
   }
 
   static let migrationIdentifiers = [
@@ -62,7 +63,8 @@ public actor SessionMetadataStore: TerminalWorkspaceStoreProtocol, AgentWorkspac
     MigrationID.createStudioArtifacts,
     MigrationID.addSelectedFolderPaths,
     MigrationID.createGitHubReviewSessions,
-    MigrationID.addArchivedSessionIds
+    MigrationID.addArchivedSessionIds,
+    MigrationID.addGitHubReviewSessionMetadata
   ]
 
   private let dbQueue: DatabaseQueue
@@ -407,6 +409,13 @@ public actor SessionMetadataStore: TerminalWorkspaceStoreProtocol, AgentWorkspac
     migrator.registerMigration(MigrationID.addArchivedSessionIds) { db in
       try db.alter(table: "session_workspace_state") { t in
         t.add(column: "archivedSessionIdsData", .blob)
+      }
+    }
+
+    migrator.registerMigration(MigrationID.addGitHubReviewSessionMetadata) { db in
+      try db.alter(table: "github_review_sessions") { t in
+        t.add(column: "pullRequestAuthorLogin", .text)
+        t.add(column: "launchKind", .text)
       }
     }
 
@@ -813,6 +822,18 @@ extension SessionMetadataStore: GitHubReviewSessionStoreProtocol {
       try GitHubReviewSessionAssociation
         .order(Column("updatedAt").desc)
         .fetchAll(db)
+    }
+  }
+
+  func deleteGitHubReviewSessionAssociation(
+    pullRequestID: String,
+    provider: SessionProviderKind
+  ) async throws {
+    try await dbQueue.write { db in
+      _ = try GitHubReviewSessionAssociation.deleteOne(
+        db,
+        key: ["pullRequestID": pullRequestID, "provider": provider.rawValue]
+      )
     }
   }
 }

@@ -57,6 +57,9 @@ public actor GitHubProjectReviewService: GitHubProjectReviewServiceProtocol {
   struct ProjectFieldValues: Equatable, Sendable {
     let status: String?
     let priority: String?
+    var baseRefName: String? = nil
+    var headRefName: String? = nil
+    var body: String = ""
   }
 
   private struct SearchPullRequest: Decodable {
@@ -318,10 +321,141 @@ public actor GitHubProjectReviewService: GitHubProjectReviewServiceProtocol {
         isDraft: pullRequest.isDraft,
         state: pullRequest.state,
         projectStatus: fields?.status,
-        projectPriority: fields?.priority
+        projectPriority: fields?.priority,
+        baseRefName: fields?.baseRefName,
+        headRefName: fields?.headRefName
       )
     }
-    return pullRequests
+    return await withDependencies(
+      pullRequests, bodies: projectFields.mapValues(\.body))
+  }
+
+  /// Merge order across the pull requests on screen: what their bodies say (see
+  /// `GitHubPullRequestDependencyParser`) plus branches stacked on each other. A prerequisite
+  /// counts while it is open, or once merged when its deploy is asked for; anything else a body
+  /// names (an issue, a merged or closed pull request) is dropped.
+  private func withDependencies(
+    _ pullRequests: [GitHubProjectPullRequest],
+    bodies: [String: String]
+  ) async -> [GitHubProjectPullRequest] {
+    let (edges, related) = Self.relations(pullRequests, bodies: bodies)
+    var states = Dictionary(
+      pullRequests.map { ($0.reference, $0.state.uppercased()) }, uniquingKeysWith: { first, _ in first })
+    let listed = Set(states.keys)
+    let outside = Set(edges.filter { listed.contains($0.after) }.map(\.before))
+      .subtracting(listed).sorted()
+    if let looked = await pullRequestStates(outside) {
+      states.merge(looked) { first, _ in first }
+    } else {
+      // GitHub could not be asked: keep them, so nothing looks ready by mistake.
+      for reference in outside { states[reference] = "OPEN" }
+    }
+    return pullRequests.map { pullRequest in
+      Self.withDependencies(pullRequest, edges: edges, states: states,
+        related: related[pullRequest.reference] ?? [])
+    }
+  }
+
+  static func withDependencies(
+    _ pullRequest: GitHubProjectPullRequest,
+    edges: [GitHubPullRequestDependencyParser.Edge],
+    states: [String: String],
+    related: [String]
+  ) -> GitHubProjectPullRequest {
+    var order: [String] = []
+    var waitsForDeploy: [String: Bool] = [:]
+    for edge in edges where edge.after == pullRequest.reference {
+      if waitsForDeploy[edge.before] == nil { order.append(edge.before) }
+      waitsForDeploy[edge.before] = (waitsForDeploy[edge.before] ?? false) || edge.waitsForDeploy
+    }
+    let dependencies = order.compactMap { reference -> GitHubPullRequestDependency? in
+      let waits = waitsForDeploy[reference] ?? false
+      switch states[reference] {
+      case "OPEN": return GitHubPullRequestDependency(reference: reference, waitsForDeploy: waits)
+      case "MERGED" where waits:
+        return GitHubPullRequestDependency(reference: reference, waitsForDeploy: true, isMerged: true)
+      default: return nil
+      }
+    }
+    return pullRequest.with(dependencies: dependencies, relatedReferences: related)
+  }
+
+  /// Edges from every body on screen and from stacked branches, and the pull requests each
+  /// one is named with ("Companion: …"), both ways.
+  static func relations(
+    _ pullRequests: [GitHubProjectPullRequest],
+    bodies: [String: String]
+  ) -> (edges: [GitHubPullRequestDependencyParser.Edge], related: [String: [String]]) {
+    let repositories = Array(Set(pullRequests.map(\.repositoryNameWithOwner)))
+    let listed = Set(pullRequests.map(\.reference))
+    var edges: [GitHubPullRequestDependencyParser.Edge] = []
+    var related: [String: [String]] = [:]
+    for pullRequest in pullRequests {
+      let parsed = GitHubPullRequestDependencyParser.parse(
+        body: bodies[pullRequest.id] ?? "", reference: pullRequest.reference,
+        repositories: repositories, listed: listed)
+      edges += parsed.edges
+      for other in parsed.related where listed.contains(other) {
+        related[pullRequest.reference, default: []].append(other)
+        related[other, default: []].append(pullRequest.reference)
+      }
+      if let base = pullRequest.baseRefName,
+        let parent = pullRequests.first(where: {
+          $0.id != pullRequest.id && $0.headRefName == base
+            && $0.repositoryNameWithOwner == pullRequest.repositoryNameWithOwner
+        })
+      {
+        edges.append(.init(before: parent.reference, after: pullRequest.reference))
+      }
+    }
+    return (edges, related)
+  }
+
+  /// States by reference, 50 per call. `resource(url:)` answers null, not an error, for an
+  /// issue or a missing pull request, so one bad reference never fails the rest.
+  /// Nil when GitHub could not be asked.
+  private func pullRequestStates(_ references: [String]) async -> [String: String]? {
+    var states: [String: String] = [:]
+    for start in stride(from: 0, to: references.count, by: 50) {
+      let batch = Array(references[start..<min(start + 50, references.count)])
+      let fields = batch.enumerated().compactMap { index, reference -> String? in
+        guard let url = Self.pullRequestURL(reference) else { return nil }
+        return "r\(index): resource(url: \"\(url)\") { ... on PullRequest { state } }"
+      }
+      guard !fields.isEmpty else { continue }
+      guard let json = try? await cli.runAuthenticatedCommand(
+        ["api", "graphql", "-f", "query=query { \(fields.joined(separator: " ")) }"], timeout: 30)
+      else { return nil }
+      states.merge(Self.decodeDependencyStates(json, references: batch)) { first, _ in first }
+    }
+    return states
+  }
+
+  static func decodeDependencyStates(_ json: String, references: [String]) -> [String: String] {
+    guard let data = json.data(using: .utf8),
+      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let dataObject = root["data"] as? [String: Any]
+    else { return [:] }
+    var states: [String: String] = [:]
+    for (index, reference) in references.enumerated() {
+      if let pullRequest = dataObject["r\(index)"] as? [String: Any],
+        let state = pullRequest["state"] as? String
+      {
+        states[reference] = state
+      }
+    }
+    return states
+  }
+
+  /// `owner/repo#12` → its pull request URL; nil for anything that is not a plain name.
+  static func pullRequestURL(_ reference: String) -> String? {
+    let pieces = reference.split(separator: "#")
+    guard pieces.count == 2, let number = Int(pieces[1]) else { return nil }
+    let repository = pieces[0].split(separator: "/")
+    guard repository.count == 2,
+      repository.allSatisfy({ $0.allSatisfy { $0.isLetter || $0.isNumber || "_.-".contains($0) } })
+    else { return nil }
+    return "https://github.com/\(repository[0])/\(repository[1])/pull/\(number)"
   }
 
   private func projectFieldValues(
@@ -337,6 +471,9 @@ public actor GitHubProjectReviewService: GitHubProjectReviewServiceProtocol {
           nodes(ids: $ids) {
             ... on PullRequest {
               id
+              body
+              baseRefName
+              headRefName
               projectItems(first: 100) {
                 nodes {
                   project { id }
@@ -512,7 +649,10 @@ public actor GitHubProjectReviewService: GitHubProjectReviewServiceProtocol {
           break
         }
       }
-      if let matchingValues {
+      if var matchingValues {
+        matchingValues.baseRefName = node["baseRefName"] as? String
+        matchingValues.headRefName = node["headRefName"] as? String
+        matchingValues.body = node["body"] as? String ?? ""
         fieldValues[id] = matchingValues
       }
     }

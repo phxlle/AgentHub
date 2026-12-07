@@ -39,6 +39,18 @@ public enum AgentHubDefaults {
   /// Type: String (default: "Repo")
   public static let sessionsSidebarGroupMode = "\(keyPrefix)sessions.sidebarGroupMode"
 
+  /// Whether the combined Sessions sidebar separates PR Reviews from My Work
+  /// Type: Bool (default: true)
+  public static let sessionsSidebarSplitReviews = "\(keyPrefix)sessions.sidebarSplitReviews"
+
+  /// Manual My Work / PR Reviews overrides keyed by sidebar session item ID
+  /// Type: [String: String]
+  public static let sessionsSidebarOriginOverrides = "\(keyPrefix)sessions.sidebarOriginOverrides"
+
+  /// Persisted collapse state for the combined Sessions sidebar sections
+  /// Type: Data (JSON-encoded SidebarCollapseState)
+  public static let sessionsSidebarCollapseState = "\(keyPrefix)sessions.sidebarCollapseState"
+
   /// Active implementation/review comparison, retained until explicitly closed
   /// Type: Data (JSON-encoded WorkflowSessionComparisonRequest)
   public static let activeWorkflowSessionComparison =

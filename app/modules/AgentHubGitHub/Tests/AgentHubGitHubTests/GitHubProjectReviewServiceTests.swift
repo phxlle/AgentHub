@@ -175,4 +175,38 @@ struct GitHubProjectReviewServiceTests {
     #expect(values["pr-1"]?.status == "Code Review 🔎")
     #expect(values["pr-1"]?.priority == "Urgent ‼️")
   }
+
+  @Test("Dependencies come from bodies and stacked branches; only open ones, or merged ones awaiting deploy, stay")
+  func dependencies() {
+    func pullRequest(_ repo: String, _ number: Int, base: String = "main", head: String)
+      -> GitHubProjectPullRequest
+    {
+      GitHubProjectPullRequest(
+        id: "\(repo)\(number)", number: number, title: "PR", url: "", repositoryName: repo,
+        repositoryNameWithOwner: "o/\(repo)", authorLogin: nil, updatedAt: nil, isDraft: false,
+        state: "OPEN", projectStatus: nil, baseRefName: base, headRefName: head)
+    }
+    let api = pullRequest("api", 993, head: "feat/describe")
+    let one = pullRequest("dashboard", 1, head: "feat/one")
+    let two = pullRequest("dashboard", 2, base: "feat/one", head: "feat/two")
+    let bodies = [
+      api.id: "Merge order: o/analytics#36 first, then #37; this PR only after both are deployed.",
+      one.id: "Companion: o/api#993.",
+    ]
+
+    let (edges, related) = GitHubProjectReviewService.relations([api, one, two], bodies: bodies)
+    let states = ["o/analytics#36": "MERGED", "o/analytics#37": "OPEN", "o/dashboard#1": "OPEN"]
+
+    let resolvedAPI = GitHubProjectReviewService.withDependencies(
+      api, edges: edges, states: states, related: related[api.reference] ?? [])
+    #expect(resolvedAPI.dependencies == [
+      GitHubPullRequestDependency(reference: "o/analytics#37", waitsForDeploy: true)
+    ])
+    #expect(resolvedAPI.relatedReferences == ["o/dashboard#1"])
+    let resolvedTwo = GitHubProjectReviewService.withDependencies(
+      two, edges: edges, states: states, related: [])
+    #expect(resolvedTwo.dependencies.map(\.reference) == ["o/dashboard#1"])
+    #expect(GitHubProjectReviewService.pullRequestURL("o/a b#1") == nil)
+    #expect(GitHubProjectReviewService.pullRequestURL("o/a\") { }#1") == nil)
+  }
 }

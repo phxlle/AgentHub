@@ -30,6 +30,8 @@ struct GitHubReviewsView: View {
   @Bindable private var promptLibrary: GitHubPromptLibrary
   private let onReview:
     (GitHubProjectPullRequest, SessionProviderKind, GitHubPromptTemplate) async -> Void
+  private let onReviewChain:
+    (([GitHubProjectPullRequest], String?, SessionProviderKind) async -> Void)?
   private let onOpenSession: (GitHubReviewSessionLink) -> Void
   @State private var recoveryFeedbackMessage: String?
   @State private var recoveryFeedbackIsError = false
@@ -38,6 +40,7 @@ struct GitHubReviewsView: View {
   @State private var sessionCommandFeedback: GitHubReviewSessionCommandFeedback?
   @State private var sessionCommandFeedbackTask: Task<Void, Never>?
   @State private var customMessageContext: GitHubReviewCustomMessageContext?
+  @State private var linkSessionTarget: GitHubLinkSessionTarget?
   @State private var pendingBulkLaunch: GitHubReviewBulkLaunch?
   @State private var pendingFollowUp: GitHubReviewBulkFollowUp?
 
@@ -53,6 +56,8 @@ struct GitHubReviewsView: View {
         SessionProviderKind,
         GitHubPromptTemplate
       ) async -> Void,
+    onReviewChain:
+      (([GitHubProjectPullRequest], String?, SessionProviderKind) async -> Void)? = nil,
     onOpenSession: @escaping (GitHubReviewSessionLink) -> Void
   ) {
     self.viewModel = viewModel
@@ -61,6 +66,7 @@ struct GitHubReviewsView: View {
     self.antigravitySessionsViewModel = antigravitySessionsViewModel
     self.promptLibrary = promptLibrary
     self.onReview = onReview
+    self.onReviewChain = onReviewChain
     self.onOpenSession = onOpenSession
   }
 
@@ -97,6 +103,27 @@ struct GitHubReviewsView: View {
           let template = GitHubPromptLibrary.customMessageTemplate(
             message: message, includePullRequestContext: includeContext)
           Task { await onReview(context.pullRequest, context.provider, template) }
+        }
+      )
+    }
+    .sheet(item: $linkSessionTarget) { target in
+      GitHubLinkSessionSheet(
+        target: target,
+        viewModels: [claudeSessionsViewModel, codexSessionsViewModel]
+          + (antigravitySessionsViewModel.map { [$0] } ?? []),
+        reviewsViewModel: viewModel,
+        onCancel: { linkSessionTarget = nil },
+        onLink: { provider, session in
+          let pullRequests = target.pullRequests
+          linkSessionTarget = nil
+          Task {
+            await viewModel.linkSession(session, provider: provider, to: pullRequests)
+            applyReviewSessionTitles()
+            showSessionCommandFeedback(
+              "Linked \(pullRequests.count) PR\(pullRequests.count == 1 ? "" : "s") to \(provider.rawValue)",
+              isError: false
+            )
+          }
         }
       )
     }
@@ -283,19 +310,38 @@ struct GitHubReviewsView: View {
     // rebuild the inventories and relink every row on its own.
     let inventories = reviewSessionInventories
     let rows = sortedReviewRows(inventories: inventories)
+    let sections = GitHubReviewMergeOrder.sections(for: rows)
     return VStack(spacing: 0) {
-      queueHeader(rows: rows)
+      queueHeader(rows: rows, sections: sections)
       Divider()
       HSplitView {
-        content(rows: rows)
+        content(rows: rows, sections: sections)
           .frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
         if let request = viewModel.pullRequests.first(where: { $0.id == viewModel.selectedPullRequestID }) {
+          let selectedChain = sections.first {
+            $0.isChain && $0.rows.contains { $0.pullRequest.id == request.id }
+          }
           VStack(spacing: 0) {
             GitHubReviewDetailView(viewModel: viewModel, request: request)
+            if let selectedChain {
+              Divider()
+              detailChainBar(selectedChain)
+            }
             Divider()
             HStack {
               Text("Actions").font(.headline)
               Spacer()
+              Button {
+                linkSessionTarget = GitHubLinkSessionTarget(
+                  pullRequests: [request],
+                  title: "#\(request.number) · \(request.title)"
+                )
+              } label: {
+                Label("Link session…", systemImage: "link.badge.plus")
+              }
+              .buttonStyle(.borderless)
+              .controlSize(.small)
+              .help("Attach an existing agent session to this pull request")
               promptMenu(provider: .codex, pullRequest: request)
               promptMenu(provider: .claude, pullRequest: request)
               promptMenu(provider: .antigravity, pullRequest: request)
@@ -303,8 +349,12 @@ struct GitHubReviewsView: View {
             .padding()
             reviewSessionsCell(
               rows.first(where: { $0.pullRequest.id == request.id })?.sessionLinks
-                ?? GitHubReviewSessionLinker.links(for: request,
-                  launches: viewModel.reviewSessionLaunches(for: request), inventories: inventories),
+                ?? GitHubReviewSessionLinker.links(
+                  for: request,
+                  launches: viewModel.reviewSessionLaunches(for: request),
+                  inventories: inventories,
+                  suppressedItemIDs: viewModel.suppressedItemIDs(for: request.id)
+                ),
               pullRequest: request)
               .padding(.horizontal).padding(.bottom)
           }
@@ -315,49 +365,154 @@ struct GitHubReviewsView: View {
     }
   }
 
-  private func queueHeader(rows: [GitHubReviewTableRow]) -> some View {
-    HStack(spacing: DesignTokens.Spacing.md) {
-      VStack(alignment: .leading, spacing: 2) {
-        Text(viewModel.selectedView?.name ?? "Code review")
-          .font(.geist(size: 17, weight: .semibold))
-        Text(
-          [viewModel.selectedProject?.displayName ?? "Select a GitHub Project view", reviewCountLabel(visible: rows.count)]
-            .joined(separator: " · ")
-        )
-        .font(.secondarySmall)
-        .foregroundStyle(.secondary)
-      }
+  private func detailChainBar(_ chain: GitHubReviewMergeSection) -> some View {
+    let chainPRs = chain.rows.map(\.pullRequest)
+    return HStack(spacing: DesignTokens.Spacing.sm) {
+      Label(
+        "\(chain.ticketKey ?? "Feature chain") · \(chainPRs.count) PRs",
+        systemImage: "point.3.connected.trianglepath.dotted"
+      )
+      .font(.secondaryDefault)
+      .foregroundStyle(.secondary)
+      .lineLimit(1)
+
       Spacer()
-      if let sessionCommandFeedback {
-        Label(
-          sessionCommandFeedback.message,
-          systemImage: sessionCommandFeedback.isError
-            ? "exclamationmark.triangle" : "paperplane.fill"
-        )
-        .font(.secondaryCaption)
-        .foregroundStyle(sessionCommandFeedback.isError ? .red : .secondary)
-        .lineLimit(1)
-        .transition(.opacity)
-      }
-      followUpButton(.reReview, rows: rows)
-      followUpButton(.resolveComments, rows: rows)
-      bulkLaunchMenu(rows: rows)
+
       Button {
-        applySuggestedOrder()
+        linkSessionTarget = GitHubLinkSessionTarget(
+          pullRequests: chainPRs,
+          title: chain.title
+        )
       } label: {
-        Label("Suggested order", systemImage: "list.number")
+        Label("Link all…", systemImage: "link.badge.plus")
       }
       .buttonStyle(.borderless)
       .controlSize(.small)
-      .help("Urgent pull requests first, then the least recently updated")
-      WorkspaceSearchField(prompt: "Search pull requests", text: $viewModel.searchText, width: 230)
+      .help("Link all \(chainPRs.count) PRs in this chain to one existing session")
+
+      if onReviewChain != nil {
+        Menu {
+          ForEach([SessionProviderKind.codex, .claude, .antigravity], id: \.self) { provider in
+            Button("Review all \(chainPRs.count) in \(provider.rawValue)") {
+              Task { await onReviewChain?(chainPRs, chain.ticketKey, provider) }
+            }
+          }
+        } label: {
+          Label("Review chain in 1 session", systemImage: "play.rectangle.on.rectangle")
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Start one combined review session covering all \(chainPRs.count) PRs in merge order")
+      }
+    }
+    .padding(.horizontal)
+    .padding(.vertical, 10)
+    .background(Color.primary.opacity(0.03))
+  }
+
+  private func queueHeader(
+    rows: [GitHubReviewTableRow],
+    sections: [GitHubReviewMergeSection]
+  ) -> some View {
+    VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+      HStack(spacing: DesignTokens.Spacing.md) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(viewModel.selectedView?.name ?? "Code review")
+            .font(.geist(size: 17, weight: .semibold))
+          Text(
+            [viewModel.selectedProject?.displayName ?? "Select a GitHub Project view", reviewCountLabel(visible: rows.count)]
+              .joined(separator: " · ")
+          )
+          .font(.secondarySmall)
+          .foregroundStyle(.secondary)
+        }
+        Spacer()
+        if let sessionCommandFeedback {
+          Label(
+            sessionCommandFeedback.message,
+            systemImage: sessionCommandFeedback.isError
+              ? "exclamationmark.triangle" : "paperplane.fill"
+          )
+          .font(.secondaryCaption)
+          .foregroundStyle(sessionCommandFeedback.isError ? .red : .secondary)
+          .lineLimit(1)
+          .transition(.opacity)
+        }
+        WorkspaceSearchField(prompt: "Search pull requests", text: $viewModel.searchText, width: 230)
+      }
+
+      HStack(spacing: DesignTokens.Spacing.md) {
+        Picker("Filter", selection: $viewModel.ownershipFilter) {
+          ForEach(GitHubReviewsViewModel.OwnershipFilter.allCases) { filter in
+            Text(filter.rawValue).tag(filter)
+          }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(width: 210)
+        .help("Filter pull requests by author")
+        Spacer()
+        followUpButton(.reReview, rows: rows)
+        followUpButton(.resolveComments, rows: rows)
+        chainLaunchMenu(sections: sections)
+        bulkLaunchMenu(rows: rows)
+        Button {
+          applySuggestedOrder()
+        } label: {
+          Label("Suggested order", systemImage: "list.number")
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .help("Urgent pull requests first, then the least recently updated")
+      }
     }
     .padding(.horizontal, DesignTokens.Spacing.lg)
     .padding(.vertical, DesignTokens.Spacing.md)
   }
 
   @ViewBuilder
-  private func content(rows: [GitHubReviewTableRow]) -> some View {
+  private func chainLaunchMenu(sections: [GitHubReviewMergeSection]) -> some View {
+    let chains = sections.filter(\.isChain)
+    if !chains.isEmpty {
+      Menu {
+        ForEach(chains) { chain in
+          let chainPRs = chain.rows.map(\.pullRequest)
+          let label = chain.ticketKey.map { "\($0) (\(chainPRs.count) PRs)" }
+            ?? "\(chainPRs.count) linked PRs"
+          Menu(label) {
+            if onReviewChain != nil {
+              ForEach([SessionProviderKind.codex, .claude, .antigravity], id: \.self) { provider in
+                Button("Review all \(chainPRs.count) in 1 \(provider.rawValue) session") {
+                  Task { await onReviewChain?(chainPRs, chain.ticketKey, provider) }
+                }
+              }
+              Divider()
+            }
+            Button("Link all \(chainPRs.count) to existing session…") {
+              linkSessionTarget = GitHubLinkSessionTarget(
+                pullRequests: chainPRs,
+                title: chain.title
+              )
+            }
+          }
+        }
+      } label: {
+        Label(
+          chains.count == 1 ? "Review chain" : "Review \(chains.count) chains",
+          systemImage: "point.3.connected.trianglepath.dotted"
+        )
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .help("Review or link all pull requests of a feature chain in a single session")
+    }
+  }
+
+  @ViewBuilder
+  private func content(
+    rows: [GitHubReviewTableRow],
+    sections: [GitHubReviewMergeSection]
+  ) -> some View {
     if let recoveryIssue = viewModel.recoveryIssue, viewModel.pullRequests.isEmpty {
       recoveryContent(recoveryIssue)
     } else if viewModel.isLoadingProjects, viewModel.projects.isEmpty {
@@ -390,8 +545,14 @@ struct GitHubReviewsView: View {
         systemImage: "checkmark.circle",
         description: Text("The selected GitHub Project view contains no matching non-draft PRs.")
       )
+    } else if rows.isEmpty {
+      ContentUnavailableView(
+        "No matching pull requests",
+        systemImage: "line.3.horizontal.decrease.circle",
+        description: Text("Adjust the ownership filter or search query to see pull requests.")
+      )
     } else {
-      pullRequestTable(rows: rows)
+      pullRequestTable(rows: rows, sections: sections)
     }
   }
 
@@ -557,12 +718,21 @@ struct GitHubReviewsView: View {
     }
   }
 
-  private func pullRequestTable(rows: [GitHubReviewTableRow]) -> some View {
-    Table(
-      rows,
+  private func pullRequestTable(
+    rows: [GitHubReviewTableRow],
+    sections: [GitHubReviewMergeSection]
+  ) -> some View {
+    let hasChains = sections.contains(where: \.isChain)
+    return Table(
+      of: GitHubReviewTableRow.self,
       selection: $viewModel.selectedPullRequestID,
       sortOrder: $viewModel.tableSortOrder
     ) {
+      TableColumn("Merge order") { row in
+        mergeOrderCell(row.mergeStep)
+      }
+      .width(min: 150, ideal: 200)
+
       TableColumn("Pull request", value: \.title) { row in
         let pullRequest = row.pullRequest
         VStack(alignment: .leading, spacing: 2) {
@@ -646,6 +816,17 @@ struct GitHubReviewsView: View {
         }
       }
       .width(min: 145, ideal: 160)
+    } rows: {
+      // Without chains the table stays one flat list, as before.
+      if hasChains {
+        ForEach(sections) { section in
+          Section(section.title) {
+            ForEach(section.rows) { TableRow($0) }
+          }
+        }
+      } else {
+        ForEach(rows) { TableRow($0) }
+      }
     }
     .scrollContentBackground(.hidden)
     .background(workspaceBackground)
@@ -776,11 +957,21 @@ struct GitHubReviewsView: View {
         sessionLinks: GitHubReviewSessionLinker.links(
           for: pullRequest,
           launches: viewModel.reviewSessionLaunches(for: pullRequest),
-          inventories: inventories
+          inventories: inventories,
+          suppressedItemIDs: viewModel.suppressedItemIDs(for: pullRequest.id)
         )
       )
     }
     let filtered = rows.filter { row in
+      let matchesOwnership: Bool = switch viewModel.ownershipFilter {
+      case .all:
+        true
+      case .toReview:
+        viewModel.isOwnPullRequest(row.pullRequest) != true
+      case .myPRs:
+        viewModel.isOwnPullRequest(row.pullRequest) == true
+      }
+      guard matchesOwnership else { return false }
       guard !query.isEmpty else { return true }
       return row.title.localizedCaseInsensitiveContains(query)
         || String(row.pullRequest.number).localizedCaseInsensitiveContains(query)
@@ -795,8 +986,13 @@ struct GitHubReviewsView: View {
 
   private func reviewCountLabel(visible: Int) -> String {
     let total = viewModel.pullRequests.count
-    guard !viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-      return "\(total) pull requests"
+    let hasSearch = !viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    guard hasSearch || viewModel.ownershipFilter != .all else {
+      let chains = GitHubReviewMergeOrder.sections(for: viewModel.pullRequests.map {
+        GitHubReviewTableRow(pullRequest: $0, sessionLinks: [])
+      }).filter(\.isChain).count
+      return chains == 0 ? "\(total) pull requests"
+        : "\(total) pull requests · \(chains) merge \(chains == 1 ? "chain" : "chains")"
     }
     return "\(visible) of \(total) pull requests"
   }
@@ -829,6 +1025,48 @@ struct GitHubReviewsView: View {
     }
   }
 
+  /// A numbered dot on a rail that joins the chain's rows, then what the pull request waits for.
+  @ViewBuilder
+  private func mergeOrderCell(_ step: GitHubReviewMergeStep?) -> some View {
+    if let step {
+      let tone: Color = step.isReady ? .green : .orange
+      HStack(spacing: DesignTokens.Spacing.sm) {
+        ZStack {
+          VStack(spacing: 0) {
+            Rectangle().fill(step.isFirst ? .clear : Color.secondary.opacity(0.25))
+            Rectangle().fill(step.isLast ? .clear : Color.secondary.opacity(0.25))
+          }
+          .frame(width: 2)
+          Text(verbatim: "\(step.step)")
+            .font(.jetBrainsMono(size: 11, weight: .semibold))
+            .foregroundStyle(step.isReady ? .white : tone)
+            .frame(width: 22, height: 22)
+            .background(Circle().fill(step.isReady ? tone : Color.clear))
+            .overlay(Circle().strokeBorder(tone, lineWidth: step.isReady ? 0 : 2))
+            .background(Circle().fill(workspaceBackground))
+        }
+        .frame(width: 24)
+        .frame(maxHeight: .infinity)
+        Text(mergeOrderText(step))
+          .font(.secondaryDefault)
+          .foregroundStyle(tone)
+          .lineLimit(2)
+      }
+      .help(mergeOrderText(step))
+    } else {
+      Text("Independent")
+        .font(.secondaryDefault)
+        .foregroundStyle(.tertiary)
+    }
+  }
+
+  private func mergeOrderText(_ step: GitHubReviewMergeStep) -> String {
+    let deployCheck = step.deployChecks.isEmpty
+      ? "" : "check \(step.deployChecks.joined(separator: ", ")) is deployed"
+    if !step.isReady { return "After \(step.waitingOn.joined(separator: ", "))" }
+    return deployCheck.isEmpty ? "Ready to merge" : "Ready, \(deployCheck)"
+  }
+
   private func applySuggestedOrder() {
     viewModel.tableSortOrder = GitHubReviewTableRow.suggestedSortOrder
   }
@@ -839,9 +1077,18 @@ struct GitHubReviewsView: View {
     pullRequest: GitHubProjectPullRequest
   ) -> some View {
     if links.isEmpty {
-      Text("No linked session")
-        .font(.secondaryCaption)
-        .foregroundStyle(.tertiary)
+      Button {
+        linkSessionTarget = GitHubLinkSessionTarget(
+          pullRequests: [pullRequest],
+          title: "#\(pullRequest.number) · \(pullRequest.title)"
+        )
+      } label: {
+        Label("Link session…", systemImage: "link.badge.plus")
+          .font(.secondaryCaption)
+          .foregroundStyle(.secondary)
+      }
+      .buttonStyle(.borderless)
+      .help("Link an existing agent session to this pull request")
     } else {
       VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
         ForEach(links) { link in
@@ -880,8 +1127,8 @@ struct GitHubReviewsView: View {
               "Open \(link.provider.rawValue) session \(link.displayName), \(link.statusText)"
             )
 
-            if canSendCommand(to: link) {
-              Menu {
+            Menu {
+              if canSendCommand(to: link) {
                 Button("Pull & review again") {
                   sendPullAndReviewAgain(to: link, pullRequest: pullRequest)
                 }
@@ -892,19 +1139,38 @@ struct GitHubReviewsView: View {
                     link: link
                   )
                 }
-              } label: {
-                Image(systemName: "paperplane")
-                  .frame(width: 20, height: 20)
-                  .contentShape(Rectangle())
+
+                Divider()
               }
-              .menuStyle(.borderlessButton)
-              .menuIndicator(.hidden)
-              .fixedSize()
-              .help("Send a follow-up command to this open session")
-              .accessibilityLabel(
-                "Send command to \(link.provider.rawValue) session \(link.displayName)"
-              )
+
+              Button("Link another session…") {
+                linkSessionTarget = GitHubLinkSessionTarget(
+                  pullRequests: [pullRequest],
+                  title: "#\(pullRequest.number) · \(pullRequest.title)"
+                )
+              }
+
+              Button("Unlink session", role: .destructive) {
+                Task {
+                  await viewModel.unlinkSession(
+                    itemID: link.itemID,
+                    provider: link.provider,
+                    from: pullRequest
+                  )
+                }
+              }
+            } label: {
+              Image(systemName: canSendCommand(to: link) ? "paperplane" : "ellipsis.circle")
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Session actions")
+            .accessibilityLabel(
+              "Actions for \(link.provider.rawValue) session \(link.displayName)"
+            )
           }
         }
       }
@@ -992,7 +1258,8 @@ struct GitHubReviewsView: View {
         resolvedPendingSessionIDs: claudeSessionsViewModel.resolvedPendingSessionHistory,
         customNames: claudeSessionsViewModel.sessionCustomNames,
         statuses: claudeSessionsViewModel.sessionStatuses,
-        ticketKeysBySessionID: ticketKeys(for: claudeSessionsViewModel)
+        ticketKeysBySessionID: ticketKeys(for: claudeSessionsViewModel),
+        pullRequestReferencesBySessionID: pullRequestReferences(for: claudeSessionsViewModel)
       ),
       GitHubReviewSessionInventory(
         provider: .codex,
@@ -1001,7 +1268,8 @@ struct GitHubReviewsView: View {
         resolvedPendingSessionIDs: codexSessionsViewModel.resolvedPendingSessionHistory,
         customNames: codexSessionsViewModel.sessionCustomNames,
         statuses: codexSessionsViewModel.sessionStatuses,
-        ticketKeysBySessionID: ticketKeys(for: codexSessionsViewModel)
+        ticketKeysBySessionID: ticketKeys(for: codexSessionsViewModel),
+        pullRequestReferencesBySessionID: pullRequestReferences(for: codexSessionsViewModel)
       ),
     ] + (antigravitySessionsViewModel.map {
       [GitHubReviewSessionInventory(
@@ -1011,9 +1279,21 @@ struct GitHubReviewsView: View {
         resolvedPendingSessionIDs: $0.resolvedPendingSessionHistory,
         customNames: $0.sessionCustomNames,
         statuses: $0.sessionStatuses,
-        ticketKeysBySessionID: ticketKeys(for: $0)
+        ticketKeysBySessionID: ticketKeys(for: $0),
+        pullRequestReferencesBySessionID: pullRequestReferences(for: $0)
       )]
     } ?? [])
+  }
+
+  private func pullRequestReferences(
+    for sessions: CLISessionsViewModel
+  ) -> [String: [GitHubPullRequestURLReference]] {
+    var result: [String: [GitHubPullRequestURLReference]] = [:]
+    for session in sessions.allSessions {
+      let references = sessions.pullRequestReferences(for: session.id)
+      if !references.isEmpty { result[session.id] = references }
+    }
+    return result
   }
 
   /// Ticket keys per session, via the Sprint board's cached detector. Project keys
@@ -1089,13 +1369,25 @@ struct GitHubReviewsView: View {
 
   private func applyReviewSessionTitles() {
     for (sessionID, title) in viewModel.linkedSessionTitles(provider: .claude) {
-      claudeSessionsViewModel.setCustomName(title, forSessionId: sessionID)
+      let existing = claudeSessionsViewModel.sessionCustomNames[sessionID]?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      if existing?.isEmpty ?? true {
+        claudeSessionsViewModel.setCustomName(title, forSessionId: sessionID)
+      }
     }
     for (sessionID, title) in viewModel.linkedSessionTitles(provider: .codex) {
-      codexSessionsViewModel.setCustomName(title, forSessionId: sessionID)
+      let existing = codexSessionsViewModel.sessionCustomNames[sessionID]?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      if existing?.isEmpty ?? true {
+        codexSessionsViewModel.setCustomName(title, forSessionId: sessionID)
+      }
     }
     for (sessionID, title) in viewModel.linkedSessionTitles(provider: .antigravity) {
-      antigravitySessionsViewModel?.setCustomName(title, forSessionId: sessionID)
+      let existing = antigravitySessionsViewModel?.sessionCustomNames[sessionID]?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      if existing?.isEmpty ?? true {
+        antigravitySessionsViewModel?.setCustomName(title, forSessionId: sessionID)
+      }
     }
   }
 
@@ -1193,6 +1485,8 @@ struct GitHubReviewTableRow: Identifiable {
 
   let pullRequest: GitHubProjectPullRequest
   let sessionLinks: [GitHubReviewSessionLink]
+  /// Set when the row is part of a merge chain.
+  var mergeStep: GitHubReviewMergeStep? = nil
 
   var id: String { pullRequest.id }
   var title: String { pullRequest.title }

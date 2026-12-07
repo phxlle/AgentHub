@@ -76,6 +76,62 @@ struct GitHubReviewSessionStoreTests {
     try await migrated.saveGitHubReviewSessionAssociation(association)
     #expect(try await migrated.githubReviewSessionAssociations().count == 1)
   }
+
+  @Test("PR author login and launch kind survive reopening the database")
+  func authorAndLaunchKindSurviveReopen() async throws {
+    let path = temporaryGitHubReviewSessionDatabasePath()
+    let store = try SessionMetadataStore(path: path)
+    let association = GitHubReviewSessionAssociation(
+      pullRequestID: "PR_kwDO_author",
+      pullRequestURL: "https://github.com/gl-ventures/example/pull/99",
+      provider: .claude,
+      pendingID: nil,
+      sessionID: "claude-session-99",
+      projectPath: "/tmp/example",
+      pullRequestAuthorLogin: "gijsvl",
+      launchKind: GitHubPromptTemplate.BuiltInKind.independentReview.rawValue
+    )
+
+    try await store.saveGitHubReviewSessionAssociation(association)
+
+    let reopened = try SessionMetadataStore(path: path)
+    let restored = try await reopened.githubReviewSessionAssociations()
+    #expect(restored.count == 1)
+    #expect(restored[0].pullRequestAuthorLogin == "gijsvl")
+    #expect(restored[0].launchKind == GitHubPromptTemplate.BuiltInKind.independentReview.rawValue)
+  }
+
+  @Test("deleteGitHubReviewSessionAssociation deletes only the targeted provider and PR row")
+  func deleteAssociationDeletesTargetedRowOnly() async throws {
+    let path = temporaryGitHubReviewSessionDatabasePath()
+    let store = try SessionMetadataStore(path: path)
+    let first = GitHubReviewSessionAssociation(
+      pullRequestID: "PR_1",
+      pullRequestURL: "https://github.com/gl-ventures/example/pull/1",
+      provider: .claude,
+      pendingID: nil,
+      sessionID: "claude-1",
+      projectPath: "/tmp/example"
+    )
+    let second = GitHubReviewSessionAssociation(
+      pullRequestID: "PR_1",
+      pullRequestURL: "https://github.com/gl-ventures/example/pull/1",
+      provider: .codex,
+      pendingID: nil,
+      sessionID: "codex-1",
+      projectPath: "/tmp/example"
+    )
+
+    try await store.saveGitHubReviewSessionAssociation(first)
+    try await store.saveGitHubReviewSessionAssociation(second)
+    try await store.deleteGitHubReviewSessionAssociation(pullRequestID: "PR_1", provider: .claude)
+
+    let reopened = try SessionMetadataStore(path: path)
+    let restored = try await reopened.githubReviewSessionAssociations()
+    #expect(restored.count == 1)
+    #expect(restored[0].providerKind == .codex)
+    #expect(restored[0].sessionID == "codex-1")
+  }
 }
 
 private func rewindPastGitHubReviewSessionMigration(at path: String) throws {
@@ -83,8 +139,11 @@ private func rewindPastGitHubReviewSessionMigration(at path: String) throws {
   try queue.write { db in
     try db.execute(sql: "DROP TABLE IF EXISTS github_review_sessions")
     try db.execute(
-      sql: "DELETE FROM grdb_migrations WHERE identifier = ?",
-      arguments: [SessionMetadataStore.MigrationID.createGitHubReviewSessions]
+      sql: "DELETE FROM grdb_migrations WHERE identifier IN (?, ?)",
+      arguments: [
+        SessionMetadataStore.MigrationID.createGitHubReviewSessions,
+        SessionMetadataStore.MigrationID.addGitHubReviewSessionMetadata,
+      ]
     )
   }
 }

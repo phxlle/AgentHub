@@ -326,6 +326,21 @@ public final class AgentHubProvider {
   /// Routes CI-failure notification taps into the monitoring UI
   public private(set) lazy var gitHubCIFailureActionRouter: GitHubCIFailureActionRouter = .init()
 
+  /// Manual sidebar origin overrides (`My Work` / `PR Reviews`), observable by SwiftUI.
+  let sessionOriginOverrideStore = SidebarSessionOriginOverrideStore()
+
+  public var sessionOriginOverrides: [String: String] {
+    sessionOriginOverrideStore.overrides
+  }
+
+  func sessionOriginOverride(for itemID: String) -> SidebarSessionOrigin? {
+    sessionOriginOverrideStore.override(for: itemID)
+  }
+
+  func setSessionOriginOverride(_ origin: SidebarSessionOrigin?, for itemID: String) {
+    sessionOriginOverrideStore.setOverride(origin, for: itemID)
+  }
+
   // MARK: - Global Session Control Panel
 
   /// Routes global-panel session selections into the main sessions UI.

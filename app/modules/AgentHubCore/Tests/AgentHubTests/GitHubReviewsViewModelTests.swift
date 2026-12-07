@@ -62,6 +62,15 @@ private actor GitHubReviewSessionStoreStub: GitHubReviewSessionStoreProtocol {
   func githubReviewSessionAssociations() async throws -> [GitHubReviewSessionAssociation] {
     associations
   }
+
+  func deleteGitHubReviewSessionAssociation(
+    pullRequestID: String,
+    provider: SessionProviderKind
+  ) async throws {
+    associations.removeAll {
+      $0.pullRequestID == pullRequestID && $0.provider == provider.rawValue
+    }
+  }
 }
 
 @MainActor
@@ -834,6 +843,270 @@ struct GitHubReviewsViewModelTests {
     #expect(viewModel.reviewSessionLaunches(for: pullRequest).first?.sessionID == result.id)
     let stored = try await store.githubReviewSessionAssociations()
     #expect(stored.first?.sessionID == result.id)
+  }
+
+  @Test("viewerLogin is persisted in UserDefaults and loaded by loadSessionAssociations")
+  func viewerLoginPersistedAndRestoredOnStartup() async {
+    let defaults = isolatedDefaults()
+    let service = GitHubProjectReviewServiceStub()
+    service.login = "phxlle"
+
+    let firstModel = GitHubReviewsViewModel(service: service, userDefaults: defaults)
+    await firstModel.loadSessionAssociations()
+    #expect(firstModel.viewerLogin == "phxlle")
+
+    let secondService = GitHubProjectReviewServiceStub()
+    secondService.login = nil
+    let restoredModel = GitHubReviewsViewModel(service: secondService, userDefaults: defaults)
+    #expect(restoredModel.viewerLogin == "phxlle")
+  }
+
+  @Test("registerReviewLaunch persists PR author login and launchKind and exposes reviewLaunchesByItemID")
+  func registerReviewLaunchExposesMetadataByItemID() async {
+    let defaults = isolatedDefaults()
+    let service = GitHubProjectReviewServiceStub()
+    let store = GitHubReviewSessionStoreStub()
+    let model = GitHubReviewsViewModel(
+      service: service,
+      sessionStore: store,
+      userDefaults: defaults
+    )
+    let pullRequest = makePullRequest(id: "pr-author-test", isDraft: false, author: "gijsvl")
+    let pendingID = UUID()
+
+    await model.registerReviewLaunch(
+      for: pullRequest,
+      provider: .claude,
+      pendingID: pendingID,
+      projectPath: "/tmp/xfa-native-mobile",
+      launchKind: .independentReview
+    )
+
+    let pendingItemID = SidebarSessionItemID.pending(provider: .claude, pendingId: pendingID)
+    let pendingLaunch = model.reviewLaunchesByItemID(provider: .claude)[pendingItemID]
+    #expect(pendingLaunch?.pullRequestAuthorLogin == "gijsvl")
+    #expect(pendingLaunch?.launchKind == .independentReview)
+
+    await model.resolveReviewLaunches([pendingID: "resolved-session-1"], provider: .claude)
+
+    let monitoredItemID = SidebarSessionItemID.monitored(
+      provider: .claude,
+      sessionId: "resolved-session-1"
+    )
+    let monitoredLaunch = model.reviewLaunchesByItemID(provider: .claude)[monitoredItemID]
+    #expect(monitoredLaunch?.pullRequestAuthorLogin == "gijsvl")
+    #expect(monitoredLaunch?.launchKind == .independentReview)
+  }
+
+  @Test("registerCombinedReviewLaunch links 3 PRs to 1 session and formats deterministic multi-PR title")
+  func combinedReviewLaunchLinksMultiplePRsWithDeterministicTitle() async {
+    let defaults = isolatedDefaults()
+    let service = GitHubProjectReviewServiceStub()
+    let store = GitHubReviewSessionStoreStub()
+    service.projects = [makeProject()]
+    let pr1 = GitHubProjectPullRequest(
+      id: "pr-1",
+      number: 1030,
+      title: "XFA-4626: API",
+      url: "https://github.com/gl-ventures/xfa-api/pull/1030",
+      repositoryName: "xfa-api",
+      repositoryNameWithOwner: "gl-ventures/xfa-api",
+      authorLogin: "gijsvl",
+      updatedAt: nil,
+      isDraft: false,
+      state: "open",
+      projectStatus: nil
+    )
+    let pr2 = GitHubProjectPullRequest(
+      id: "pr-2",
+      number: 1091,
+      title: "XFA-4626: Stats",
+      url: "https://github.com/gl-ventures/xfa-statistics-service/pull/1091",
+      repositoryName: "xfa-statistics-service",
+      repositoryNameWithOwner: "gl-ventures/xfa-statistics-service",
+      authorLogin: "gijsvl",
+      updatedAt: nil,
+      isDraft: false,
+      state: "open",
+      projectStatus: nil
+    )
+    let pr3 = GitHubProjectPullRequest(
+      id: "pr-3",
+      number: 1722,
+      title: "XFA-4626: Dashboard",
+      url: "https://github.com/gl-ventures/xfa-dashboard/pull/1722",
+      repositoryName: "xfa-dashboard",
+      repositoryNameWithOwner: "gl-ventures/xfa-dashboard",
+      authorLogin: "gijsvl",
+      updatedAt: nil,
+      isDraft: false,
+      state: "open",
+      projectStatus: nil
+    )
+    service.pullRequests = [pr1, pr2, pr3]
+
+    let model = GitHubReviewsViewModel(
+      service: service,
+      sessionStore: store,
+      userDefaults: defaults
+    )
+    await model.load()
+
+    let pendingID = UUID()
+    await model.registerCombinedReviewLaunch(
+      for: [pr1, pr2, pr3],
+      provider: .claude,
+      pendingID: pendingID,
+      projectPath: "/tmp/xfa-api"
+    )
+    await model.resolveReviewLaunches([pendingID: "combined-session-1"], provider: .claude)
+
+    let itemID = SidebarSessionItemID.monitored(provider: .claude, sessionId: "combined-session-1")
+    let linkedRefs = model.linkedPullRequestReferencesByItemID(provider: .claude)[itemID] ?? []
+    #expect(linkedRefs.map(\.number) == [1030, 1091, 1722])
+    #expect(model.linkedSessionTitles(provider: .claude)["combined-session-1"] == "XFA-4626 (3 PRs)")
+
+    let prA = GitHubProjectPullRequest(
+      id: "pr-a",
+      number: 10,
+      title: "Bump lodash",
+      url: "https://github.com/gl-ventures/xfa-api/pull/10",
+      repositoryName: "xfa-api",
+      repositoryNameWithOwner: "gl-ventures/xfa-api",
+      authorLogin: "renovate",
+      updatedAt: nil,
+      isDraft: false,
+      state: "open",
+      projectStatus: nil
+    )
+    let prB = GitHubProjectPullRequest(
+      id: "pr-b",
+      number: 20,
+      title: "Bump yaml",
+      url: "https://github.com/gl-ventures/xfa-dashboard/pull/20",
+      repositoryName: "xfa-dashboard",
+      repositoryNameWithOwner: "gl-ventures/xfa-dashboard",
+      authorLogin: "renovate",
+      updatedAt: nil,
+      isDraft: false,
+      state: "open",
+      projectStatus: nil
+    )
+    service.pullRequests = [prA, prB]
+    await model.refreshPullRequests()
+    let session2 = makeSession(id: "combined-session-2", date: .now, message: nil)
+    await model.linkSession(session2, provider: .codex, to: [prA, prB])
+    #expect(model.linkedSessionTitles(provider: .codex)["combined-session-2"] == "Review 2 PRs (#10, #20)")
+  }
+
+  @Test("linkSession and unlinkSession manage explicit associations and suppress inferred re-linking")
+  func linkAndUnlinkManageStoreAndSuppression() async throws {
+    let defaults = isolatedDefaults()
+    let service = GitHubProjectReviewServiceStub()
+    let store = GitHubReviewSessionStoreStub()
+    let model = GitHubReviewsViewModel(
+      service: service,
+      sessionStore: store,
+      userDefaults: defaults
+    )
+
+    let pullRequest = makePullRequest(id: "pr-link-unlink", isDraft: false, author: "gijsvl")
+    let explicitSession = makeSession(
+      id: "explicit-old",
+      date: Date(timeIntervalSince1970: 100),
+      message: "Normal session"
+    )
+    let inferredNewerSession = makeSession(
+      id: "inferred-new",
+      date: Date(timeIntervalSince1970: 500),
+      message: "Perform an independent code review of \(pullRequest.url)"
+    )
+
+    await model.linkSession(explicitSession, provider: .claude, to: [pullRequest])
+    #expect(try await store.githubReviewSessionAssociations().count == 1)
+
+    let inventory = GitHubReviewSessionInventory(
+      provider: .claude,
+      sessions: [explicitSession, inferredNewerSession],
+      pendingSessions: [],
+      resolvedPendingSessionIDs: [:],
+      customNames: [:],
+      statuses: [:],
+      pullRequestReferencesBySessionID: [
+        inferredNewerSession.id: [
+          try #require(GitHubPullRequestURLReference(urlString: pullRequest.url))
+        ]
+      ]
+    )
+
+    let linksWithExplicit = GitHubReviewSessionLinker.links(
+      for: pullRequest,
+      launches: model.reviewSessionLaunches(for: pullRequest),
+      inventories: [inventory],
+      suppressedItemIDs: model.suppressedItemIDs(for: pullRequest.id)
+    )
+    #expect(linksWithExplicit.map(\.session.id) == ["explicit-old"])
+    #expect(linksWithExplicit.first?.isExplicit == true)
+
+    let explicitItemID = SidebarSessionItemID.monitored(provider: .claude, sessionId: "explicit-old")
+    await model.unlinkSession(itemID: explicitItemID, provider: .claude, from: pullRequest)
+    #expect(try await store.githubReviewSessionAssociations().isEmpty)
+    #expect(model.suppressedItemIDs(for: pullRequest.id).contains(explicitItemID))
+
+    let inferredItemID = SidebarSessionItemID.monitored(provider: .claude, sessionId: "inferred-new")
+    await model.unlinkSession(itemID: inferredItemID, provider: .claude, from: pullRequest)
+    let linksAfterSuppress = GitHubReviewSessionLinker.links(
+      for: pullRequest,
+      launches: model.reviewSessionLaunches(for: pullRequest),
+      inventories: [inventory],
+      suppressedItemIDs: model.suppressedItemIDs(for: pullRequest.id)
+    )
+    #expect(linksAfterSuppress.isEmpty)
+  }
+
+  @Test("suppressedPullRequestURLs tracks unlinked URLs for the sidebar and clears when re-linked")
+  func suppressedPullRequestURLsTracksAndClears() async {
+    let defaults = isolatedDefaults()
+    let service = GitHubProjectReviewServiceStub()
+    let store = GitHubReviewSessionStoreStub()
+    service.projects = [makeProject()]
+    let pullRequest = makePullRequest(id: "pr-suppress-url", isDraft: false, author: "gijsvl")
+    service.pullRequests = [pullRequest]
+
+    let model = GitHubReviewsViewModel(
+      service: service,
+      sessionStore: store,
+      userDefaults: defaults
+    )
+    await model.load()
+
+    let session = makeSession(id: "session-suppress", date: .now, message: nil)
+    let itemID = SidebarSessionItemID.monitored(provider: .claude, sessionId: session.id)
+
+    await model.unlinkSession(itemID: itemID, provider: .claude, from: pullRequest)
+    #expect(model.suppressedPullRequestURLs(for: itemID).contains(pullRequest.url.lowercased()))
+
+    await model.linkSession(session, provider: .claude, to: [pullRequest])
+    #expect(model.suppressedPullRequestURLs(for: itemID).isEmpty)
+  }
+
+  @Test("renderedCombinedReviewPrompt satisfies GitHubReviewSessionLinker.isReviewPrompt")
+  func combinedReviewPromptMatchesReviewPromptDetector() {
+    let project = makeProject()
+    let view = project.views[1]
+    let pullRequest = makePullRequest(id: "pr-combined", isDraft: false, author: "gijsvl")
+    let library = GitHubPromptLibrary(userDefaults: isolatedDefaults())
+
+    let prompt = library.renderedCombinedReviewPrompt(
+      pullRequests: [pullRequest],
+      chainTitle: "XFA-2129",
+      project: project,
+      view: view,
+      provider: .claude
+    )
+
+    #expect(GitHubReviewSessionLinker.isReviewPrompt(prompt))
+    #expect(prompt.contains(pullRequest.url))
   }
 
   private func makeProject() -> GitHubReviewProject {
