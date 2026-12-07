@@ -13,6 +13,8 @@ struct GitHubReviewSessionLaunch: Equatable, Sendable {
   let pendingID: UUID?
   let sessionID: String?
   let projectPath: String
+  let pullRequestAuthorLogin: String?
+  let launchKind: GitHubPromptTemplate.BuiltInKind?
   let launchedAt: Date
 
   init(
@@ -22,6 +24,8 @@ struct GitHubReviewSessionLaunch: Equatable, Sendable {
     pendingID: UUID?,
     sessionID: String? = nil,
     projectPath: String,
+    pullRequestAuthorLogin: String? = nil,
+    launchKind: GitHubPromptTemplate.BuiltInKind? = nil,
     launchedAt: Date
   ) {
     self.pullRequestID = pullRequestID
@@ -30,6 +34,8 @@ struct GitHubReviewSessionLaunch: Equatable, Sendable {
     self.pendingID = pendingID
     self.sessionID = sessionID
     self.projectPath = projectPath
+    self.pullRequestAuthorLogin = pullRequestAuthorLogin
+    self.launchKind = launchKind
     self.launchedAt = launchedAt
   }
 
@@ -42,6 +48,8 @@ struct GitHubReviewSessionLaunch: Equatable, Sendable {
       pendingID: association.pendingUUID,
       sessionID: association.sessionID,
       projectPath: association.projectPath,
+      pullRequestAuthorLogin: association.pullRequestAuthorLogin,
+      launchKind: association.launchKind.flatMap(GitHubPromptTemplate.BuiltInKind.init(rawValue:)),
       launchedAt: association.createdAt
     )
   }
@@ -54,6 +62,8 @@ struct GitHubReviewSessionLaunch: Equatable, Sendable {
       pendingID: pendingID,
       sessionID: sessionID,
       projectPath: projectPath,
+      pullRequestAuthorLogin: pullRequestAuthorLogin,
+      launchKind: launchKind?.rawValue,
       createdAt: launchedAt
     )
   }
@@ -66,6 +76,8 @@ struct GitHubReviewSessionLaunch: Equatable, Sendable {
       pendingID: pendingID,
       sessionID: sessionID,
       projectPath: projectPath,
+      pullRequestAuthorLogin: pullRequestAuthorLogin,
+      launchKind: launchKind,
       launchedAt: launchedAt
     )
   }
@@ -81,6 +93,8 @@ struct GitHubReviewSessionInventory {
   /// Jira ticket keys each session works on (branch, name, prompt), so a PR titled
   /// "XFA-123: …" links to the session that implements XFA-123.
   var ticketKeysBySessionID: [String: [String]] = [:]
+  /// Pull request URL references detected on each session (e.g. transcript links).
+  var pullRequestReferencesBySessionID: [String: [GitHubPullRequestURLReference]] = [:]
   /// Built on first use and shared by every PR row: linking used to scan all
   /// sessions' messages once per PR, per render.
   let lookup = GitHubReviewSessionLookup()
@@ -101,9 +115,16 @@ final class GitHubReviewSessionLookup {
         sessionsByTicketKey[key, default: []].append(session)
       }
       var urls = Set<String>()
+      for reference in inventory.pullRequestReferencesBySessionID[session.id] ?? [] {
+        urls.insert(reference.url.lowercased())
+      }
       for message in [session.firstMessage, session.lastMessage].compactMap({ $0 })
-      where GitHubReviewSessionLinker.isReviewPrompt(message) {
-        urls.formUnion(GitHubReviewSessionLinker.pullRequestURLs(in: message))
+      where GitHubReviewSessionLinker.isReviewPrompt(message)
+        || SidebarSessionOriginClassifier.classify(firstMessage: message).origin == .prReview
+      {
+        for url in GitHubReviewSessionLinker.pullRequestURLs(in: message) {
+          urls.insert(url.lowercased())
+        }
       }
       for url in urls { reviewSessionsByURL[url, default: []].append(session) }
     }
@@ -117,6 +138,25 @@ struct GitHubReviewSessionLink: Identifiable, Equatable {
   let isPending: Bool
   let displayName: String
   let status: SessionStatus?
+  let isExplicit: Bool
+
+  init(
+    provider: SessionProviderKind,
+    session: CLISession,
+    itemID: String,
+    isPending: Bool,
+    displayName: String,
+    status: SessionStatus?,
+    isExplicit: Bool = false
+  ) {
+    self.provider = provider
+    self.session = session
+    self.itemID = itemID
+    self.isPending = isPending
+    self.displayName = displayName
+    self.status = status
+    self.isExplicit = isExplicit
+  }
 
   var id: String { itemID }
 
@@ -135,7 +175,8 @@ enum GitHubReviewSessionLinker {
   static func links(
     for pullRequest: GitHubProjectPullRequest,
     launches: [GitHubReviewSessionLaunch],
-    inventories: [GitHubReviewSessionInventory]
+    inventories: [GitHubReviewSessionInventory],
+    suppressedItemIDs: Set<String> = []
   ) -> [GitHubReviewSessionLink] {
     var candidates: [String: GitHubReviewSessionLink] = [:]
 
@@ -150,7 +191,7 @@ enum GitHubReviewSessionLinker {
           let session = lookup.byID[sessionID]
         {
           insert(
-            link(for: session, inventory: inventory),
+            link(for: session, inventory: inventory, isExplicit: true),
             into: &candidates
           )
         } else if let pendingID = launch.pendingID,
@@ -158,7 +199,7 @@ enum GitHubReviewSessionLinker {
           let session = lookup.byID[sessionID]
         {
           insert(
-            link(for: session, inventory: inventory),
+            link(for: session, inventory: inventory, isExplicit: true),
             into: &candidates
           )
         } else if let pendingID = launch.pendingID,
@@ -177,7 +218,8 @@ enum GitHubReviewSessionLinker {
               ),
               isPending: true,
               displayName: pending.worktree.name,
-              status: nil
+              status: nil,
+              isExplicit: true
             ),
             into: &candidates
           )
@@ -191,24 +233,29 @@ enum GitHubReviewSessionLinker {
         for session in pullRequestKeys.flatMap({ lookup.sessionsByTicketKey[$0] ?? [] })
         where sessionPath(session.projectPath, belongsTo: pullRequest.repositoryName)
         {
-          insert(link(for: session, inventory: inventory), into: &candidates)
+          let candidate = link(for: session, inventory: inventory, isExplicit: false)
+          if !suppressedItemIDs.contains(candidate.id) {
+            insert(candidate, into: &candidates)
+          }
         }
       }
 
-      for session in lookup.reviewSessionsByURL[pullRequest.url] ?? [] {
-        insert(
-          link(for: session, inventory: inventory),
-          into: &candidates
-        )
+      for session in lookup.reviewSessionsByURL[pullRequest.url.lowercased()] ?? [] {
+        let candidate = link(for: session, inventory: inventory, isExplicit: false)
+        if !suppressedItemIDs.contains(candidate.id) {
+          insert(candidate, into: &candidates)
+        }
       }
     }
 
     var latestByProvider: [SessionProviderKind: GitHubReviewSessionLink] = [:]
     for candidate in candidates.values {
-      if let current = latestByProvider[candidate.provider],
-        current.session.lastActivityAt >= candidate.session.lastActivityAt
-      {
-        continue
+      if let current = latestByProvider[candidate.provider] {
+        if current.isExplicit != candidate.isExplicit {
+          if current.isExplicit { continue }
+        } else if current.session.lastActivityAt >= candidate.session.lastActivityAt {
+          continue
+        }
       }
       latestByProvider[candidate.provider] = candidate
     }
@@ -225,17 +272,20 @@ enum GitHubReviewSessionLinker {
     _ link: GitHubReviewSessionLink,
     into candidates: inout [String: GitHubReviewSessionLink]
   ) {
-    if let existing = candidates[link.id],
-      existing.session.lastActivityAt >= link.session.lastActivityAt
-    {
-      return
+    if let existing = candidates[link.id] {
+      if existing.isExplicit != link.isExplicit {
+        if existing.isExplicit { return }
+      } else if existing.session.lastActivityAt >= link.session.lastActivityAt {
+        return
+      }
     }
     candidates[link.id] = link
   }
 
   private static func link(
     for session: CLISession,
-    inventory: GitHubReviewSessionInventory
+    inventory: GitHubReviewSessionInventory,
+    isExplicit: Bool
   ) -> GitHubReviewSessionLink {
     GitHubReviewSessionLink(
       provider: inventory.provider,
@@ -246,7 +296,8 @@ enum GitHubReviewSessionLinker {
       ),
       isPending: false,
       displayName: inventory.customNames[session.id] ?? session.displayName,
-      status: inventory.statuses[session.id]
+      status: inventory.statuses[session.id],
+      isExplicit: isExplicit
     )
   }
 

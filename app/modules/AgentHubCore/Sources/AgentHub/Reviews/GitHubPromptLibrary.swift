@@ -172,6 +172,48 @@ final class GitHubPromptLibrary {
     return result.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
+  func renderedCombinedReviewPrompt(
+    pullRequests: [GitHubProjectPullRequest],
+    chainTitle: String?,
+    project: GitHubReviewProject,
+    view: GitHubProjectView,
+    provider: SessionProviderKind
+  ) -> String {
+    _ = provider
+    let heading = chainTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let featureLabel =
+      (heading?.isEmpty == false ? heading : nil)
+      ?? "\(pullRequests.count) linked pull requests"
+    let prList = pullRequests.enumerated().map { index, pullRequest in
+      let author = pullRequest.authorLogin.map { "@\($0)" } ?? "Unknown"
+      return
+        "\(index + 1). \(pullRequest.title) (#\(pullRequest.number)) — \(pullRequest.repositoryNameWithOwner) by \(author)\n   URL: \(pullRequest.url)"
+    }.joined(separator: "\n")
+
+    var result = """
+      Perform an independent code review (read-only) of these \(pullRequests.count) pull requests together as one feature (\(featureLabel)) in merge order:
+      - GitHub Project: \(project.displayName)
+      - Project view: \(view.name)
+
+      Pull requests (in merge order):
+      \(prList)
+
+      Use `gh pr view <url>` and `gh pr diff <url>` for each pull request above. Read the repository instructions before reviewing. Check both each PR individually and cross-PR consistency (API contracts, shared types, migrations, and merge order). Run relevant read-only checks or tests when they materially improve confidence.
+
+      Do not edit files, commit, push, approve, request changes, or post comments to GitHub. Return only a unified review report for the user. Group or label findings by PR/repository, ordered by severity, with file and line references. Explain the impact and concrete remediation. If there are no findings, say so explicitly and mention any residual test or coverage risk.
+      """
+
+    result += "\n\n\(GitHubAPIBudgetGuidance.text)"
+
+    let trimmedSharedInstructions = sharedInstructions.trimmingCharacters(
+      in: .whitespacesAndNewlines
+    )
+    if !trimmedSharedInstructions.isEmpty {
+      result += "\n\nShared AgentHub instructions:\n\(trimmedSharedInstructions)"
+    }
+    return result.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
   private func persistTemplates() {
     guard let data = try? encoder.encode(templates) else { return }
     defaults.set(data, forKey: DefaultsKey.templates)

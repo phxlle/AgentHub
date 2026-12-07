@@ -149,9 +149,17 @@ public struct MultiProviderSessionsListView: View {
   @State private var expandedWorkspaceSessionGroups: Set<String> = []
   @AppStorage(AgentHubDefaults.sessionsSidebarGroupMode)
   private var sidebarGroupMode: SidebarGroupMode = .repo
+  @AppStorage(AgentHubDefaults.sessionsSidebarSplitReviews)
+  private var splitPRReviews: Bool = true
   @State private var collapsedStatusGroups: Set<StatusGroupCategory> = []
+  @State private var collapsedOriginGroups: Set<SidebarSessionOrigin> = []
+  @State private var collapsedPinnedOrigins: Set<SidebarSessionOrigin> = []
+  @State private var collapsedScopedStatusGroups: Set<ScopedStatusGroupKey> = []
+  @State private var collapsedScopedProjectGroups: Set<ScopedProjectGroupKey> = []
+  @State private var collapsedScopedFolderGroups: Set<ScopedProjectGroupKey> = []
   @State private var isAttentionSectionCollapsed: Bool = false
   @State private var isPinnedSectionCollapsed: Bool = false
+  @State private var didLoadCollapseState: Bool = false
   /// Manual drag order for the pinned section, `itemId -> position`. Seeded
   /// synchronously from SQLite on first render so the user's arrangement is
   /// there on the first frame rather than snapping into place after a load.
@@ -251,6 +259,7 @@ public struct MultiProviderSessionsListView: View {
       if multiLaunchViewModel == nil {
         multiLaunchViewModel = makeLaunchViewModel()
       }
+      loadSidebarCollapseStateIfNeeded()
       loadPinnedSessionOrderIfNeeded()
       consumeGlobalSessionSelectionIfNeeded()
       consumeGlobalWorkflowComparisonIfNeeded()
@@ -939,6 +948,7 @@ public struct MultiProviderSessionsListView: View {
     let isPending: Bool
     let sessionStatus: SessionStatus?
     let linkedPullRequests: [GitHubPullRequestURLReference]
+    let classification: SidebarSessionClassification
     /// Set for a session that is still starting, so it can be closed.
     var pendingID: UUID? = nil
   }
@@ -992,13 +1002,24 @@ public struct MultiProviderSessionsListView: View {
 
   private var selectedSessionItems: [SelectedSessionItem] {
     var results: [SelectedSessionItem] = []
+    let reviewsViewModel = agentHub?.gitHubReviewsViewModel
+    let viewerLogin = reviewsViewModel?.viewerLogin
+    let knownPRsByID = reviewsViewModel?.knownPullRequestsByID() ?? [:]
+    let knownPRsByURL = reviewsViewModel?.knownPullRequestsByURL() ?? [:]
+
     let claudeReviewReferences =
-      agentHub?.gitHubReviewsViewModel.linkedPullRequestReferencesByItemID(provider: .claude) ?? [:]
+      reviewsViewModel?.linkedPullRequestReferencesByItemID(provider: .claude) ?? [:]
     let codexReviewReferences =
-      agentHub?.gitHubReviewsViewModel.linkedPullRequestReferencesByItemID(provider: .codex) ?? [:]
+      reviewsViewModel?.linkedPullRequestReferencesByItemID(provider: .codex) ?? [:]
+    let claudeReviewLaunches =
+      reviewsViewModel?.reviewLaunchesByItemID(provider: .claude) ?? [:]
+    let codexReviewLaunches =
+      reviewsViewModel?.reviewLaunchesByItemID(provider: .codex) ?? [:]
 
     for pending in claudeViewModel.pendingHubSessions {
       let itemID = Self.pendingItemID(.claude, pending.id)
+      let linkedPRs = claudeReviewReferences[itemID] ?? []
+      let reviewLaunch = claudeReviewLaunches[itemID]
       results.append(
         SelectedSessionItem(
           id: itemID,
@@ -1007,13 +1028,25 @@ public struct MultiProviderSessionsListView: View {
           timestamp: pending.startedAt,
           isPending: true,
           sessionStatus: nil,
-          linkedPullRequests: claudeReviewReferences[itemID] ?? [],
+          linkedPullRequests: linkedPRs,
+          classification: classifySessionItem(
+            itemID: itemID,
+            firstMessage: pending.initialPrompt,
+            branchName: pending.worktree.name,
+            reviewLaunch: reviewLaunch,
+            linkedPullRequests: linkedPRs,
+            knownPRsByID: knownPRsByID,
+            knownPRsByURL: knownPRsByURL,
+            viewerLogin: viewerLogin
+          ),
           pendingID: pending.id
         ))
     }
 
     for pending in codexViewModel.pendingHubSessions {
       let itemID = Self.pendingItemID(.codex, pending.id)
+      let linkedPRs = codexReviewReferences[itemID] ?? []
+      let reviewLaunch = codexReviewLaunches[itemID]
       results.append(
         SelectedSessionItem(
           id: itemID,
@@ -1022,7 +1055,17 @@ public struct MultiProviderSessionsListView: View {
           timestamp: pending.startedAt,
           isPending: true,
           sessionStatus: nil,
-          linkedPullRequests: codexReviewReferences[itemID] ?? [],
+          linkedPullRequests: linkedPRs,
+          classification: classifySessionItem(
+            itemID: itemID,
+            firstMessage: pending.initialPrompt,
+            branchName: pending.worktree.name,
+            reviewLaunch: reviewLaunch,
+            linkedPullRequests: linkedPRs,
+            knownPRsByID: knownPRsByID,
+            knownPRsByURL: knownPRsByURL,
+            viewerLogin: viewerLogin
+          ),
           pendingID: pending.id
         ))
     }
@@ -1032,6 +1075,12 @@ public struct MultiProviderSessionsListView: View {
     // activity feed no longer rebuilds this list or re-creates every row.
     for session in claudeViewModel.monitoredCLISessions {
       let itemID = Self.monitoredItemID(.claude, session.id)
+      let linkedPRs = mergedPullRequestReferences(
+        claudeViewModel.pullRequestReferences(for: session.id),
+        claudeReviewReferences[itemID] ?? [],
+        excludingURLs: reviewsViewModel?.suppressedPullRequestURLs(for: itemID) ?? []
+      )
+      let reviewLaunch = claudeReviewLaunches[itemID]
       results.append(
         SelectedSessionItem(
           id: itemID,
@@ -1040,15 +1089,28 @@ public struct MultiProviderSessionsListView: View {
           timestamp: session.lastActivityAt,
           isPending: false,
           sessionStatus: claudeViewModel.sessionStatus(for: session.id),
-          linkedPullRequests: mergedPullRequestReferences(
-            claudeViewModel.pullRequestReferences(for: session.id),
-            claudeReviewReferences[itemID] ?? []
+          linkedPullRequests: linkedPRs,
+          classification: classifySessionItem(
+            itemID: itemID,
+            firstMessage: session.firstMessage,
+            branchName: session.branchName,
+            reviewLaunch: reviewLaunch,
+            linkedPullRequests: linkedPRs,
+            knownPRsByID: knownPRsByID,
+            knownPRsByURL: knownPRsByURL,
+            viewerLogin: viewerLogin
           )
         ))
     }
 
     for session in codexViewModel.monitoredCLISessions {
       let itemID = Self.monitoredItemID(.codex, session.id)
+      let linkedPRs = mergedPullRequestReferences(
+        codexViewModel.pullRequestReferences(for: session.id),
+        codexReviewReferences[itemID] ?? [],
+        excludingURLs: reviewsViewModel?.suppressedPullRequestURLs(for: itemID) ?? []
+      )
+      let reviewLaunch = codexReviewLaunches[itemID]
       results.append(
         SelectedSessionItem(
           id: itemID,
@@ -1057,20 +1119,32 @@ public struct MultiProviderSessionsListView: View {
           timestamp: session.lastActivityAt,
           isPending: false,
           sessionStatus: codexViewModel.sessionStatus(for: session.id),
-          linkedPullRequests: mergedPullRequestReferences(
-            codexViewModel.pullRequestReferences(for: session.id),
-            codexReviewReferences[itemID] ?? []
+          linkedPullRequests: linkedPRs,
+          classification: classifySessionItem(
+            itemID: itemID,
+            firstMessage: session.firstMessage,
+            branchName: session.branchName,
+            reviewLaunch: reviewLaunch,
+            linkedPullRequests: linkedPRs,
+            knownPRsByID: knownPRsByID,
+            knownPRsByURL: knownPRsByURL,
+            viewerLogin: viewerLogin
           )
         ))
     }
 
     if let antigravityViewModel {
       let antigravityReviewReferences =
-        agentHub?.gitHubReviewsViewModel.linkedPullRequestReferencesByItemID(provider: .antigravity)
+        reviewsViewModel?.linkedPullRequestReferencesByItemID(provider: .antigravity)
+        ?? [:]
+      let antigravityReviewLaunches =
+        reviewsViewModel?.reviewLaunchesByItemID(provider: .antigravity)
         ?? [:]
 
       for pending in antigravityViewModel.pendingHubSessions {
         let itemID = Self.pendingItemID(.antigravity, pending.id)
+        let linkedPRs = antigravityReviewReferences[itemID] ?? []
+        let reviewLaunch = antigravityReviewLaunches[itemID]
         results.append(
           SelectedSessionItem(
             id: itemID,
@@ -1079,13 +1153,29 @@ public struct MultiProviderSessionsListView: View {
             timestamp: pending.startedAt,
             isPending: true,
             sessionStatus: nil,
-            linkedPullRequests: antigravityReviewReferences[itemID] ?? [],
+            linkedPullRequests: linkedPRs,
+            classification: classifySessionItem(
+              itemID: itemID,
+              firstMessage: pending.initialPrompt,
+              branchName: pending.worktree.name,
+              reviewLaunch: reviewLaunch,
+              linkedPullRequests: linkedPRs,
+              knownPRsByID: knownPRsByID,
+              knownPRsByURL: knownPRsByURL,
+              viewerLogin: viewerLogin
+            ),
             pendingID: pending.id
           ))
       }
 
       for session in antigravityViewModel.monitoredCLISessions {
         let itemID = Self.monitoredItemID(.antigravity, session.id)
+        let linkedPRs = mergedPullRequestReferences(
+          antigravityViewModel.pullRequestReferences(for: session.id),
+          antigravityReviewReferences[itemID] ?? [],
+          excludingURLs: reviewsViewModel?.suppressedPullRequestURLs(for: itemID) ?? []
+        )
+        let reviewLaunch = antigravityReviewLaunches[itemID]
         results.append(
           SelectedSessionItem(
             id: itemID,
@@ -1094,9 +1184,16 @@ public struct MultiProviderSessionsListView: View {
             timestamp: session.lastActivityAt,
             isPending: false,
             sessionStatus: antigravityViewModel.sessionStatus(for: session.id),
-            linkedPullRequests: mergedPullRequestReferences(
-              antigravityViewModel.pullRequestReferences(for: session.id),
-              antigravityReviewReferences[itemID] ?? []
+            linkedPullRequests: linkedPRs,
+            classification: classifySessionItem(
+              itemID: itemID,
+              firstMessage: session.firstMessage,
+              branchName: session.branchName,
+              reviewLaunch: reviewLaunch,
+              linkedPullRequests: linkedPRs,
+              knownPRsByID: knownPRsByID,
+              knownPRsByURL: knownPRsByURL,
+              viewerLogin: viewerLogin
             )
           ))
       }
@@ -1105,12 +1202,46 @@ public struct MultiProviderSessionsListView: View {
     return results.sorted { $0.timestamp > $1.timestamp }
   }
 
+  private func classifySessionItem(
+    itemID: String,
+    firstMessage: String?,
+    branchName: String?,
+    reviewLaunch: GitHubReviewSessionLaunch?,
+    linkedPullRequests: [GitHubPullRequestURLReference],
+    knownPRsByID: [String: GitHubProjectPullRequest],
+    knownPRsByURL: [String: GitHubProjectPullRequest],
+    viewerLogin: String?
+  ) -> SidebarSessionClassification {
+    let associatedPR =
+      reviewLaunch.flatMap {
+        knownPRsByID[$0.pullRequestID] ?? knownPRsByURL[$0.pullRequestURL.lowercased()]
+      }
+      ?? linkedPullRequests.lazy.compactMap { knownPRsByURL[$0.url.lowercased()] }.first
+    let linkedAuthors = linkedPullRequests.compactMap {
+      knownPRsByURL[$0.url.lowercased()]?.authorLogin
+    }
+    return SidebarSessionOriginClassifier.classify(
+      firstMessage: firstMessage,
+      branchName: branchName,
+      reviewLaunch: reviewLaunch,
+      associatedPullRequest: associatedPR,
+      linkedPullRequestAuthors: linkedAuthors,
+      hasLinkedPullRequest: !linkedPullRequests.isEmpty,
+      viewerLogin: viewerLogin,
+      manualOverride: agentHub?.sessionOriginOverride(for: itemID)
+    )
+  }
+
   private func mergedPullRequestReferences(
     _ detected: [GitHubPullRequestURLReference],
-    _ associated: [GitHubPullRequestURLReference]
+    _ associated: [GitHubPullRequestURLReference],
+    excludingURLs: Set<String> = []
   ) -> [GitHubPullRequestURLReference] {
     var seen: Set<GitHubPullRequestURLReference> = []
-    return (detected + associated).filter { seen.insert($0).inserted }
+    return (detected + associated).filter { reference in
+      guard !excludingURLs.contains(reference.url.lowercased()) else { return false }
+      return seen.insert(reference).inserted
+    }
   }
 
   private func selectedSessionCustomName(for item: SelectedSessionItem) -> String? {
@@ -1510,8 +1641,14 @@ public struct MultiProviderSessionsListView: View {
       repositories: Array(orderedTrackedRepos),
       groupMode: sidebarGroupMode,
       worktreeDisplayMode: worktreeDisplayMode,
+      splitByOrigin: splitPRReviews,
+      origin: { $0.classification.origin },
+      collapsedOriginGroups: collapsedOriginGroups,
+      collapsedPinnedOrigins: collapsedPinnedOrigins,
       collapsedProjectGroups: collapsedProjectGroups,
       collapsedStatusGroups: collapsedStatusGroups,
+      collapsedScopedProjectGroups: collapsedScopedProjectGroups,
+      collapsedScopedStatusGroups: collapsedScopedStatusGroups,
       isAttentionSectionCollapsed: isAttentionSectionCollapsed,
       isPinnedSectionCollapsed: isPinnedSectionCollapsed,
       isPinned: isPinned,
@@ -1550,6 +1687,7 @@ public struct MultiProviderSessionsListView: View {
     return VStack(alignment: .leading, spacing: 0) {
       SessionsSectionHeader(
         groupMode: $sidebarGroupMode,
+        splitPRReviews: $splitPRReviews,
         repos: orderedTrackedRepos,
         isRefreshingGitHubStates: isRefreshingGitHubStates,
         canRefreshGitHubStates: canRefreshGitHubStates,
@@ -1594,190 +1732,430 @@ public struct MultiProviderSessionsListView: View {
         }
       }
 
-      // Pinned sessions section
-      let pinned = pinnedSessionItems(from: ordinaryItems)
-      if !pinned.isEmpty {
-        PinnedSectionHeader(
-          count: pinned.count,
-          isExpanded: !isPinnedSectionCollapsed,
-          onToggle: {
-            withAnimation(.easeInOut(duration: 0.25)) {
-              isPinnedSectionCollapsed.toggle()
-            }
+      // Pinned & grouped sessions (either split by My Work / PR Reviews or flat)
+      if splitPRReviews {
+        let ownWorkItems = ordinaryItems.filter { $0.classification.origin == .ownWork }
+        let prReviewItems = ordinaryItems.filter { $0.classification.origin == .prReview }
+        let showOwnWork =
+          !ownWorkItems.isEmpty
+          || (sidebarGroupMode == .repo && !orderedTrackedRepos.isEmpty)
+          || !workspaceViewModel.workspaces.isEmpty
+        let showPRReviews = !prReviewItems.isEmpty
+        let visibleOrigins: [SidebarSessionOrigin] = [
+          showOwnWork ? .ownWork : nil,
+          showPRReviews ? .prReview : nil,
+        ].compactMap { $0 }
+
+        ForEach(visibleOrigins) { origin in
+          let originItems = origin == .ownWork ? ownWorkItems : prReviewItems
+          let visibleOriginItems = originItems.filter { !isWorkspaceOwned($0) }
+          let visibleCount = visibleOriginItems.count
+          let workingCount = visibleOriginItems.filter {
+            StatusGroupCategory.category(for: $0.sessionStatus) == .working
+          }.count
+          let readyCount = visibleOriginItems.filter {
+            StatusGroupCategory.category(for: $0.sessionStatus) == .ready
+          }.count
+          let isOriginExpanded = !collapsedOriginGroups.contains(origin)
+
+          if origin == .prReview && showOwnWork {
+            Divider()
+              .padding(.vertical, 6)
           }
-        )
-        .transition(.opacity)
 
-        if !isPinnedSectionCollapsed {
-          PinnedReorderableList(
-            items: pinned,
-            onMove: movePinnedItem,
-            onDrop: finishMovingPinnedItems
-          ) { item in
-            sessionRow(for: item)
-          }
-          .padding(.top, 2)
-        }
-      }
-
-      switch sidebarGroupMode {
-      case .repo:
-        let sections = groupedSelectedSessionSections(from: ordinaryItems)
-        if !sections.isEmpty {
-          ForEach(sections) { section in
-            let isFolderExpanded = !collapsedFolderGroups.contains(section.id)
-            if section.isFolderGroup {
-              FolderGroupHeader(
-                name: section.displayName,
-                itemCount: orderedTrackedRepos.filter {
-                  SessionFolderDiscovery.isDirectChild($0.path, of: section.id)
-                }.count,
-                isExpanded: isFolderExpanded,
-                onToggle: {
-                  withAnimation(.easeInOut(duration: 0.2)) {
-                    if isFolderExpanded {
-                      collapsedFolderGroups.insert(section.id)
-                    } else {
-                      collapsedFolderGroups.remove(section.id)
-                    }
-                  }
-                },
-                onRemove: { requestFolderRemoval(section) }
-              )
-            }
-
-            if !section.isFolderGroup || isFolderExpanded {
-              ForEach(section.groups) { group in
-                let isExpanded = !collapsedProjectGroups.contains(group.id)
-                let groupWorkspaces = workspaceViewModel.workspaces(for: group.id)
-                let worktreeModule = worktreeModule(for: group.id)
-                let worktreeSessionCount =
-                  worktreeModule == nil
-                  ? 0
-                  : group.items.filter { !$0.isPending }.count
-
-                VStack(alignment: .leading, spacing: 0) {
-                  ProjectGroupHeader(
-                    name: group.displayName,
-                    isExpanded: isExpanded,
-                    canToggle: !group.items.isEmpty || !groupWorkspaces.isEmpty,
-                    isSelected: selectedModuleLandingPath == group.id && group.items.isEmpty
-                      && groupWorkspaces.isEmpty,
-                    onToggle: {
-                      withAnimation(.easeInOut(duration: 0.25)) {
-                        if isExpanded {
-                          collapsedProjectGroups.insert(group.id)
-                        } else {
-                          collapsedProjectGroups.remove(group.id)
-                        }
-                      }
-                    },
-                    onSelectEmptyModule: {
-                      selectEmptyModule(group.id)
-                    },
-                    repoPath: group.id,
-                    onStartSession: {
-                      triggerNewSessionFlow(preferredRepositoryPath: group.id)
-                    },
-                    onCreateWorkspace: {
-                      createWorkspace(projectPath: group.id)
-                    },
-                    onShowProjectDetails: {
-                      projectDetailsSheetItem = ProjectDetailsSheetItem(
-                        projectPath: group.id,
-                        displayName: group.displayName
-                      )
-                    },
-                    onOpenInFinder: {
-                      NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: group.id)
-                    },
-                    onOpenGitHub: {
-                      gitHubSheetItem = GitHubSheetItem(projectPath: group.id)
-                    },
-                    onArchiveSessions: group.items.isEmpty
-                      ? nil
-                      : {
-                        archiveSessions(group.items, groupName: group.displayName)
-                      },
-                    removeTitle: worktreeModule == nil ? "Remove" : "Remove from AgentHub",
-                    onRemove: section.isFolderGroup
-                      ? nil
-                      : removeAction(
-                        for: group,
-                        worktreeModule: worktreeModule,
-                        worktreeSessionCount: worktreeSessionCount
-                      ),
-                    onDeleteWorktree: worktreeModule.map { worktree in
-                      {
-                        worktreeModuleDeleteConfirmation = WorktreeModuleDeleteConfirmation(
-                          worktree: worktree,
-                          displayName: group.displayName,
-                          sessionCount: worktreeSessionCount,
-                          providerKind: providerKindForWorktreeModule(worktree, items: group.items)
-                        )
-                      }
-                    }
-                  )
-
-                  if isExpanded {
-                    // Indent module children so the module → session hierarchy reads
-                    // at a glance.
-                    VStack(alignment: .leading, spacing: 0) {
-                      workspaceRows(for: groupWorkspaces, ownedItems: workspaceOwnedItems)
-                      sessionRows(for: group.items.filter { !isWorkspaceOwned($0) })
-                    }
-                    .padding(.leading, 12)
-                  }
+          SessionOriginSectionHeader(
+            origin: origin,
+            count: visibleCount,
+            workingCount: workingCount,
+            readyCount: readyCount,
+            isExpanded: isOriginExpanded,
+            onToggle: {
+              withAnimation(.easeInOut(duration: 0.2)) {
+                if isOriginExpanded {
+                  collapsedOriginGroups.insert(origin)
+                } else {
+                  collapsedOriginGroups.remove(origin)
                 }
-                .padding(.leading, section.isFolderGroup ? 14 : 0)
+                saveSidebarCollapseState()
               }
             }
+          )
 
-            if worktreeDisplayMode == .separateModules {
-              RepositoryModuleSectionDivider()
-            }
-          }
-        }
-
-      case .status:
-        if !workspaceViewModel.workspaces.isEmpty {
-          VStack(alignment: .leading, spacing: 4) {
-            Text("Workspaces")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(.secondary)
-              .padding(.top, 6)
-            workspaceRows(for: workspaceViewModel.workspaces, ownedItems: workspaceOwnedItems)
-          }
-        }
-        let grouped = statusGroupedSessions(from: ordinaryItems)
-        ForEach(StatusGroupCategory.allCases) { category in
-          let items = (grouped[category] ?? []).filter { !isWorkspaceOwned($0) }
-          if !items.isEmpty {
-            let isExpanded = !collapsedStatusGroups.contains(category)
-
-            StatusGroupSectionHeader(
-              category: category,
-              count: items.count,
-              isExpanded: isExpanded,
-              onToggle: {
-                withAnimation(.easeInOut(duration: 0.25)) {
-                  if isExpanded {
-                    collapsedStatusGroups.insert(category)
-                  } else {
-                    collapsedStatusGroups.remove(category)
-                  }
-                }
-              }
+          if isOriginExpanded {
+            originSubsections(
+              for: originItems,
+              origin: origin,
+              workspaceOwnedItems: workspaceOwnedItems
             )
-
-            if isExpanded {
-              sessionRows(for: items)
+            .padding(.leading, 10)
+            .overlay(alignment: .leading) {
+              Rectangle()
+                .fill(Color.borderSubtle.opacity(0.6))
+                .frame(width: 1)
+                .padding(.vertical, 4)
             }
           }
         }
+      } else {
+        originSubsections(
+          for: ordinaryItems,
+          origin: nil,
+          workspaceOwnedItems: workspaceOwnedItems
+        )
       }
     }
     .padding(.bottom, 8)
+  }
+
+  private func isPinnedCollapsed(for origin: SidebarSessionOrigin?) -> Bool {
+    if let origin {
+      return collapsedPinnedOrigins.contains(origin)
+    }
+    return isPinnedSectionCollapsed
+  }
+
+  private func togglePinnedCollapsed(for origin: SidebarSessionOrigin?) {
+    if let origin {
+      if collapsedPinnedOrigins.contains(origin) {
+        collapsedPinnedOrigins.remove(origin)
+      } else {
+        collapsedPinnedOrigins.insert(origin)
+      }
+    } else {
+      isPinnedSectionCollapsed.toggle()
+    }
+    saveSidebarCollapseState()
+  }
+
+  private func isStatusGroupCollapsed(
+    _ category: StatusGroupCategory,
+    origin: SidebarSessionOrigin?
+  ) -> Bool {
+    if let origin {
+      return collapsedScopedStatusGroups.contains(
+        ScopedStatusGroupKey(origin: origin, category: category)
+      )
+    }
+    return collapsedStatusGroups.contains(category)
+  }
+
+  private func toggleStatusGroupCollapsed(
+    _ category: StatusGroupCategory,
+    origin: SidebarSessionOrigin?
+  ) {
+    if let origin {
+      let key = ScopedStatusGroupKey(origin: origin, category: category)
+      if collapsedScopedStatusGroups.contains(key) {
+        collapsedScopedStatusGroups.remove(key)
+      } else {
+        collapsedScopedStatusGroups.insert(key)
+      }
+    } else {
+      if collapsedStatusGroups.contains(category) {
+        collapsedStatusGroups.remove(category)
+      } else {
+        collapsedStatusGroups.insert(category)
+      }
+    }
+    saveSidebarCollapseState()
+  }
+
+  private func isProjectGroupCollapsed(
+    _ groupID: String,
+    origin: SidebarSessionOrigin?
+  ) -> Bool {
+    if let origin {
+      return collapsedScopedProjectGroups.contains(
+        ScopedProjectGroupKey(origin: origin, groupID: groupID)
+      )
+    }
+    return collapsedProjectGroups.contains(groupID)
+  }
+
+  private func toggleProjectGroupCollapsed(
+    _ groupID: String,
+    origin: SidebarSessionOrigin?
+  ) {
+    if let origin {
+      let key = ScopedProjectGroupKey(origin: origin, groupID: groupID)
+      if collapsedScopedProjectGroups.contains(key) {
+        collapsedScopedProjectGroups.remove(key)
+      } else {
+        collapsedScopedProjectGroups.insert(key)
+      }
+    } else {
+      if collapsedProjectGroups.contains(groupID) {
+        collapsedProjectGroups.remove(groupID)
+      } else {
+        collapsedProjectGroups.insert(groupID)
+      }
+    }
+  }
+
+  private func isFolderGroupCollapsed(
+    _ sectionID: String,
+    origin: SidebarSessionOrigin?
+  ) -> Bool {
+    if let origin {
+      return collapsedScopedFolderGroups.contains(
+        ScopedProjectGroupKey(origin: origin, groupID: sectionID)
+      )
+    }
+    return collapsedFolderGroups.contains(sectionID)
+  }
+
+  private func toggleFolderGroupCollapsed(
+    _ sectionID: String,
+    origin: SidebarSessionOrigin?
+  ) {
+    if let origin {
+      let key = ScopedProjectGroupKey(origin: origin, groupID: sectionID)
+      if collapsedScopedFolderGroups.contains(key) {
+        collapsedScopedFolderGroups.remove(key)
+      } else {
+        collapsedScopedFolderGroups.insert(key)
+      }
+    } else {
+      if collapsedFolderGroups.contains(sectionID) {
+        collapsedFolderGroups.remove(sectionID)
+      } else {
+        collapsedFolderGroups.insert(sectionID)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func originSubsections(
+    for items: [SelectedSessionItem],
+    origin: SidebarSessionOrigin?,
+    workspaceOwnedItems: [String: [SelectedSessionItem]]
+  ) -> some View {
+    let showOriginBadge = origin == nil
+    let pinned = pinnedSessionItems(from: items)
+    let pinnedCollapsed = isPinnedCollapsed(for: origin)
+    if !pinned.isEmpty {
+      PinnedSectionHeader(
+        count: pinned.count,
+        isExpanded: !pinnedCollapsed,
+        isNested: origin != nil,
+        onToggle: {
+          withAnimation(.easeInOut(duration: 0.25)) {
+            togglePinnedCollapsed(for: origin)
+          }
+        }
+      )
+      .transition(.opacity)
+
+      if !pinnedCollapsed {
+        PinnedReorderableList(
+          items: pinned,
+          onMove: movePinnedItem,
+          onDrop: finishMovingPinnedItems
+        ) { item in
+          sessionRow(for: item, showOriginBadgeInTitleRow: showOriginBadge)
+        }
+        .padding(.top, 2)
+      }
+    }
+
+    switch sidebarGroupMode {
+    case .repo:
+      repoSectionsContent(
+        for: items,
+        origin: origin,
+        workspaceOwnedItems: workspaceOwnedItems
+      )
+    case .status:
+      statusSectionsContent(
+        for: items,
+        origin: origin,
+        workspaceOwnedItems: workspaceOwnedItems
+      )
+    }
+  }
+
+  @ViewBuilder
+  private func repoSectionsContent(
+    for items: [SelectedSessionItem],
+    origin: SidebarSessionOrigin?,
+    workspaceOwnedItems: [String: [SelectedSessionItem]]
+  ) -> some View {
+    let sections: [SidebarRepositoryModuleSection<SelectedSessionItem>] =
+      if origin == .prReview {
+        SidebarSessionOrdering.repositoryModuleSections(
+          from: items,
+          repositories: Array(orderedTrackedRepos),
+          selectedFolderPaths: [],
+          worktreeDisplayMode: worktreeDisplayMode,
+          isPinned: isPinned,
+          projectPath: { $0.session.projectPath },
+          timestamp: { $0.timestamp },
+          id: { $0.id }
+        ).compactMap { section in
+          let nonEmptyGroups = section.groups.filter { !$0.items.isEmpty }
+          guard !nonEmptyGroups.isEmpty else { return nil }
+          return SidebarRepositoryModuleSection(
+            id: section.id,
+            displayName: section.displayName,
+            groups: nonEmptyGroups,
+            isFolderGroup: section.isFolderGroup
+          )
+        }
+      } else {
+        groupedSelectedSessionSections(from: items)
+      }
+
+    if !sections.isEmpty {
+      ForEach(sections) { section in
+        let isFolderExpanded = !isFolderGroupCollapsed(section.id, origin: origin)
+        if section.isFolderGroup {
+          FolderGroupHeader(
+            name: section.displayName,
+            itemCount: orderedTrackedRepos.filter {
+              SessionFolderDiscovery.isDirectChild($0.path, of: section.id)
+            }.count,
+            isExpanded: isFolderExpanded,
+            onToggle: {
+              withAnimation(.easeInOut(duration: 0.2)) {
+                toggleFolderGroupCollapsed(section.id, origin: origin)
+              }
+            },
+            onRemove: { requestFolderRemoval(section) }
+          )
+        }
+
+        if !section.isFolderGroup || isFolderExpanded {
+          ForEach(section.groups) { group in
+            let isExpanded = !isProjectGroupCollapsed(group.id, origin: origin)
+            let groupWorkspaces =
+              origin == .prReview ? [] : workspaceViewModel.workspaces(for: group.id)
+            let worktreeModule = worktreeModule(for: group.id)
+            let worktreeSessionCount =
+              worktreeModule == nil
+              ? 0
+              : group.items.filter { !$0.isPending }.count
+
+            VStack(alignment: .leading, spacing: 0) {
+              ProjectGroupHeader(
+                name: group.displayName,
+                isExpanded: isExpanded,
+                canToggle: !group.items.isEmpty || !groupWorkspaces.isEmpty,
+                isSelected: selectedModuleLandingPath == group.id && group.items.isEmpty
+                  && groupWorkspaces.isEmpty,
+                onToggle: {
+                  withAnimation(.easeInOut(duration: 0.25)) {
+                    toggleProjectGroupCollapsed(group.id, origin: origin)
+                  }
+                },
+                onSelectEmptyModule: {
+                  selectEmptyModule(group.id)
+                },
+                repoPath: group.id,
+                onStartSession: {
+                  triggerNewSessionFlow(preferredRepositoryPath: group.id)
+                },
+                onCreateWorkspace: {
+                  createWorkspace(projectPath: group.id)
+                },
+                onShowProjectDetails: {
+                  projectDetailsSheetItem = ProjectDetailsSheetItem(
+                    projectPath: group.id,
+                    displayName: group.displayName
+                  )
+                },
+                onOpenInFinder: {
+                  NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: group.id)
+                },
+                onOpenGitHub: {
+                  gitHubSheetItem = GitHubSheetItem(projectPath: group.id)
+                },
+                onArchiveSessions: group.items.isEmpty
+                  ? nil
+                  : {
+                    archiveSessions(group.items, groupName: group.displayName)
+                  },
+                removeTitle: worktreeModule == nil ? "Remove" : "Remove from AgentHub",
+                onRemove: section.isFolderGroup
+                  ? nil
+                  : removeAction(
+                    for: group,
+                    worktreeModule: worktreeModule,
+                    worktreeSessionCount: worktreeSessionCount
+                  ),
+                onDeleteWorktree: worktreeModule.map { worktree in
+                  {
+                    worktreeModuleDeleteConfirmation = WorktreeModuleDeleteConfirmation(
+                      worktree: worktree,
+                      displayName: group.displayName,
+                      sessionCount: worktreeSessionCount,
+                      providerKind: providerKindForWorktreeModule(worktree, items: group.items)
+                    )
+                  }
+                }
+              )
+
+              if isExpanded {
+                // Indent module children so the module → session hierarchy reads
+                // at a glance.
+                VStack(alignment: .leading, spacing: 0) {
+                  workspaceRows(for: groupWorkspaces, ownedItems: workspaceOwnedItems)
+                  sessionRows(
+                    for: group.items.filter { !isWorkspaceOwned($0) },
+                    showOriginBadgeInTitleRow: origin == nil
+                  )
+                }
+                .padding(.leading, 12)
+              }
+            }
+            .padding(.leading, section.isFolderGroup ? 14 : 0)
+          }
+        }
+
+        if worktreeDisplayMode == .separateModules {
+          RepositoryModuleSectionDivider()
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func statusSectionsContent(
+    for items: [SelectedSessionItem],
+    origin: SidebarSessionOrigin?,
+    workspaceOwnedItems: [String: [SelectedSessionItem]]
+  ) -> some View {
+    if origin != .prReview && !workspaceViewModel.workspaces.isEmpty {
+      VStack(alignment: .leading, spacing: 4) {
+        Text("Workspaces")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.secondary)
+          .padding(.top, 6)
+        workspaceRows(for: workspaceViewModel.workspaces, ownedItems: workspaceOwnedItems)
+      }
+    }
+    let grouped = statusGroupedSessions(from: items)
+    ForEach(StatusGroupCategory.allCases) { category in
+      let categoryItems = (grouped[category] ?? []).filter { !isWorkspaceOwned($0) }
+      if !categoryItems.isEmpty {
+        let isExpanded = !isStatusGroupCollapsed(category, origin: origin)
+
+        StatusGroupSectionHeader(
+          category: category,
+          count: categoryItems.count,
+          isExpanded: isExpanded,
+          isNested: origin != nil,
+          onToggle: {
+            withAnimation(.easeInOut(duration: 0.25)) {
+              toggleStatusGroupCollapsed(category, origin: origin)
+            }
+          }
+        )
+
+        if isExpanded {
+          sessionRows(for: categoryItems, showOriginBadgeInTitleRow: origin == nil)
+        }
+      }
+    }
   }
 
   private struct SidebarWorkflowComparison {
@@ -1981,6 +2359,8 @@ public struct MultiProviderSessionsListView: View {
           customName: selectedSessionCustomName(for: item),
           sessionStatus: item.sessionStatus,
           linkedPullRequests: item.linkedPullRequests,
+          sessionOrigin: item.classification.origin,
+          reviewAuthorLogin: item.classification.reviewAuthorLogin,
           colorScheme: colorScheme,
           isPinned: isPinned(item),
           onPin: nil,
@@ -2008,10 +2388,13 @@ public struct MultiProviderSessionsListView: View {
   }
 
   @ViewBuilder
-  private func sessionRows(for items: [SelectedSessionItem]) -> some View {
+  private func sessionRows(
+    for items: [SelectedSessionItem],
+    showOriginBadgeInTitleRow: Bool = true
+  ) -> some View {
     VStack(spacing: 6) {
       ForEach(items) { item in
-        sessionRow(for: item)
+        sessionRow(for: item, showOriginBadgeInTitleRow: showOriginBadgeInTitleRow)
           .transition(.opacity)
           .id(item.id)
       }
@@ -2026,6 +2409,7 @@ public struct MultiProviderSessionsListView: View {
   private func sessionRow(
     for item: SelectedSessionItem,
     isPrimaryOverride: Bool? = nil,
+    showOriginBadgeInTitleRow: Bool = true,
     onSelectOverride: (() -> Void)? = nil
   ) -> some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -2038,6 +2422,9 @@ public struct MultiProviderSessionsListView: View {
         customName: selectedSessionCustomName(for: item),
         sessionStatus: item.sessionStatus,
         linkedPullRequests: item.linkedPullRequests,
+        sessionOrigin: item.classification.origin,
+        reviewAuthorLogin: item.classification.reviewAuthorLogin,
+        showOriginBadgeInTitleRow: showOriginBadgeInTitleRow,
         colorScheme: colorScheme,
         isPinned: isPinned(item),
         onPin: item.isPending
@@ -3158,6 +3545,44 @@ public struct MultiProviderSessionsListView: View {
           isAttentionSectionCollapsed = false
           didReveal = true
         }
+      } else if splitPRReviews {
+        let itemOrigin = item.classification.origin
+        if collapsedOriginGroups.remove(itemOrigin) != nil {
+          didReveal = true
+        }
+        if isPinned(item) {
+          if collapsedPinnedOrigins.remove(itemOrigin) != nil {
+            didReveal = true
+          }
+        } else {
+          switch sidebarGroupMode {
+          case .repo:
+            let modulePath = WorktreeModuleResolver.modulePath(
+              for: item.session.projectPath,
+              repositories: Array(orderedTrackedRepos),
+              mode: worktreeDisplayMode
+            )
+            didReveal =
+              collapsedScopedProjectGroups.remove(
+                ScopedProjectGroupKey(origin: itemOrigin, groupID: modulePath)
+              ) != nil || didReveal
+            if itemOrigin == .ownWork {
+              for folderPath in orderedSelectedFolderPaths
+              where SessionFolderDiscovery.isDirectChild(modulePath, of: folderPath) {
+                didReveal =
+                  collapsedScopedFolderGroups.remove(
+                    ScopedProjectGroupKey(origin: itemOrigin, groupID: folderPath)
+                  ) != nil || didReveal
+              }
+            }
+          case .status:
+            let category = StatusGroupCategory.category(for: item.sessionStatus)
+            didReveal =
+              collapsedScopedStatusGroups.remove(
+                ScopedStatusGroupKey(origin: itemOrigin, category: category)
+              ) != nil || didReveal
+          }
+        }
       } else if isPinned(item) {
         if isPinnedSectionCollapsed {
           isPinnedSectionCollapsed = false
@@ -3183,12 +3608,60 @@ public struct MultiProviderSessionsListView: View {
       scrollToSessionId = targetID
       return
     }
+    saveSidebarCollapseState()
 
     // The row only enters the view tree on the update that applies the reveal
     // above, so give SwiftUI that pass before asking to scroll to it.
     Task { @MainActor in
       scrollToSessionId = targetID
     }
+  }
+
+  private struct SidebarCollapseState: Codable {
+    struct ScopedStatusKey: Codable {
+      let origin: String?
+      let category: String
+    }
+
+    var collapsedOriginGroups: [String] = []
+    var collapsedPinnedOrigins: [String] = []
+    var collapsedScopedStatusGroups: [ScopedStatusKey] = []
+    var collapsedStatusGroups: [String] = []
+    var isPinnedSectionCollapsed: Bool = false
+  }
+
+  private func loadSidebarCollapseStateIfNeeded() {
+    guard !didLoadCollapseState else { return }
+    didLoadCollapseState = true
+    guard
+      let data = UserDefaults.standard.data(forKey: AgentHubDefaults.sessionsSidebarCollapseState),
+      let state = try? JSONDecoder().decode(SidebarCollapseState.self, from: data)
+    else { return }
+    collapsedOriginGroups = Set(state.collapsedOriginGroups.compactMap(SidebarSessionOrigin.init(rawValue:)))
+    collapsedPinnedOrigins = Set(state.collapsedPinnedOrigins.compactMap(SidebarSessionOrigin.init(rawValue:)))
+    collapsedScopedStatusGroups = Set(
+      state.collapsedScopedStatusGroups.compactMap { entry in
+        guard let category = StatusGroupCategory(rawValue: entry.category) else { return nil }
+        let origin = entry.origin.flatMap(SidebarSessionOrigin.init(rawValue:))
+        return ScopedStatusGroupKey(origin: origin, category: category)
+      }
+    )
+    collapsedStatusGroups = Set(state.collapsedStatusGroups.compactMap(StatusGroupCategory.init(rawValue:)))
+    isPinnedSectionCollapsed = state.isPinnedSectionCollapsed
+  }
+
+  private func saveSidebarCollapseState() {
+    let state = SidebarCollapseState(
+      collapsedOriginGroups: collapsedOriginGroups.map(\.rawValue).sorted(),
+      collapsedPinnedOrigins: collapsedPinnedOrigins.map(\.rawValue).sorted(),
+      collapsedScopedStatusGroups: collapsedScopedStatusGroups.map {
+        SidebarCollapseState.ScopedStatusKey(origin: $0.origin?.rawValue, category: $0.category.rawValue)
+      },
+      collapsedStatusGroups: collapsedStatusGroups.map(\.rawValue).sorted(),
+      isPinnedSectionCollapsed: isPinnedSectionCollapsed
+    )
+    guard let data = try? JSONEncoder().encode(state) else { return }
+    UserDefaults.standard.set(data, forKey: AgentHubDefaults.sessionsSidebarCollapseState)
   }
 }
 
@@ -3403,11 +3876,96 @@ private struct ProjectGroupHeader: View {
   }
 }
 
+// MARK: - SessionOriginSectionHeader
+
+private struct SessionOriginSectionHeader: View {
+  let origin: SidebarSessionOrigin
+  let count: Int
+  var workingCount: Int = 0
+  var readyCount: Int = 0
+  let isExpanded: Bool
+  let onToggle: () -> Void
+
+  @State private var isHovered: Bool = false
+  @Environment(\.colorScheme) private var colorScheme
+
+  private var accentColor: Color {
+    switch origin {
+    case .ownWork: return .primary
+    case .prReview: return .blue
+    }
+  }
+
+  var body: some View {
+    Button(action: onToggle) {
+      HStack(spacing: 7) {
+        Image(systemName: origin.systemImage)
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(origin == .prReview ? .blue : .secondary)
+          .frame(width: 14)
+        Text(origin.rawValue)
+          .font(Font.geist(size: 13, weight: .bold))
+          .foregroundColor(accentColor)
+        Text("\(count)")
+          .font(Font.geist(size: 11, weight: .medium))
+          .foregroundColor(.secondary)
+        Spacer(minLength: 4)
+        if !isExpanded {
+          HStack(spacing: 6) {
+            if workingCount > 0 {
+              statusPill(count: workingCount, label: "working", color: .blue)
+            }
+            if readyCount > 0 {
+              statusPill(count: readyCount, label: "ready", color: .green)
+            }
+          }
+        }
+        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+          .font(.system(size: 10, weight: .medium))
+          .foregroundColor(.secondary)
+          .padding(.trailing, 4)
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .padding(.vertical, 6)
+    .padding(.horizontal, 6)
+    .background(
+      RoundedRectangle(cornerRadius: 6, style: .continuous)
+        .fill(
+          isHovered
+            ? Color.brandPrimary.opacity(colorScheme == .dark ? 0.14 : 0.11)
+            : Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.04))
+    )
+    .padding(.top, 4)
+    .padding(.bottom, 2)
+    .contentShape(Rectangle())
+    .onHover { isHovered = $0 }
+    .animation(.easeInOut(duration: 0.15), value: isHovered)
+    .accessibilityLabel("\(origin.rawValue), \(count) sessions")
+    .accessibilityHint(isExpanded ? "Collapse section" : "Expand section")
+  }
+
+  private func statusPill(count: Int, label: String, color: Color) -> some View {
+    HStack(spacing: 4) {
+      Circle()
+        .fill(color)
+        .frame(width: 6, height: 6)
+      Text("\(count) \(label)")
+        .font(Font.geist(size: 10, weight: .medium))
+        .foregroundColor(.secondary)
+    }
+    .lineLimit(1)
+    .fixedSize(horizontal: true, vertical: false)
+  }
+}
+
 // MARK: - PinnedSectionHeader
 
 private struct PinnedSectionHeader: View {
   let count: Int
   let isExpanded: Bool
+  var isNested: Bool = false
   let onToggle: () -> Void
 
   @State private var isHovered: Bool = false
@@ -3420,8 +3978,8 @@ private struct PinnedSectionHeader: View {
           .font(.system(size: 10))
           .foregroundColor(.secondary)
         Text("Pinned")
-          .font(Font.geist(size: 13, weight: .semibold))
-          .foregroundColor(.primary)
+          .font(Font.geist(size: isNested ? 12 : 13, weight: .semibold))
+          .foregroundColor(isNested ? .primary.opacity(0.85) : .primary)
         Text("\(count)")
           .font(Font.geist(size: 11, weight: .regular))
           .foregroundColor(.secondary)
@@ -3506,6 +4064,7 @@ private struct StatusGroupSectionHeader: View {
   let category: StatusGroupCategory
   let count: Int
   let isExpanded: Bool
+  var isNested: Bool = false
   let onToggle: () -> Void
 
   @State private var isHovered: Bool = false
@@ -3516,10 +4075,10 @@ private struct StatusGroupSectionHeader: View {
       HStack(spacing: 8) {
         Circle()
           .fill(category.color)
-          .frame(width: 10, height: 10)
+          .frame(width: isNested ? 8 : 10, height: isNested ? 8 : 10)
         Text(category.rawValue)
-          .font(Font.geist(size: 13, weight: .semibold))
-          .foregroundColor(.primary)
+          .font(Font.geist(size: isNested ? 12 : 13, weight: .semibold))
+          .foregroundColor(isNested ? .primary.opacity(0.85) : .primary)
         Text("\(count)")
           .font(Font.geist(size: 11, weight: .regular))
           .foregroundColor(.secondary)
@@ -3615,6 +4174,7 @@ private struct StartSessionSheet: View {
 
 private struct SessionsSectionHeader: View {
   @Binding var groupMode: SidebarGroupMode
+  @Binding var splitPRReviews: Bool
   let repos: [SelectedRepository]
   let isRefreshingGitHubStates: Bool
   let canRefreshGitHubStates: Bool
@@ -3642,7 +4202,7 @@ private struct SessionsSectionHeader: View {
           showGroupPopover.toggle()
         }
         .popover(isPresented: $showGroupPopover, arrowEdge: .bottom) {
-          GroupByPopover(groupMode: $groupMode)
+          GroupByPopover(groupMode: $groupMode, splitPRReviews: $splitPRReviews)
         }
         .accessibilityLabel("Group sessions")
 
@@ -3739,9 +4299,10 @@ private struct NewSessionMenu: View {
 
 private struct GroupByPopover: View {
   @Binding var groupMode: SidebarGroupMode
+  @Binding var splitPRReviews: Bool
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
+    VStack(alignment: .leading, spacing: 10) {
       HStack {
         Text("Group by")
           .font(Font.geist(size: 13, weight: .medium))
@@ -3755,9 +4316,16 @@ private struct GroupByPopover: View {
         .pickerStyle(.menu)
         .fixedSize()
       }
+
+      Divider()
+
+      Toggle("Separate PR Reviews", isOn: $splitPRReviews)
+        .font(Font.geist(size: 12.5, weight: .medium))
+        .toggleStyle(.switch)
+        .controlSize(.small)
     }
     .padding(12)
-    .frame(minWidth: 200)
+    .frame(minWidth: 230)
   }
 }
 

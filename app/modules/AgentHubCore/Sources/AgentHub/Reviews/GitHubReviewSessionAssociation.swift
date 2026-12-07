@@ -11,6 +11,17 @@ protocol GitHubReviewSessionStoreProtocol: Sendable {
     _ association: GitHubReviewSessionAssociation
   ) async throws
   func githubReviewSessionAssociations() async throws -> [GitHubReviewSessionAssociation]
+  func deleteGitHubReviewSessionAssociation(
+    pullRequestID: String,
+    provider: SessionProviderKind
+  ) async throws
+}
+
+extension GitHubReviewSessionStoreProtocol {
+  func deleteGitHubReviewSessionAssociation(
+    pullRequestID: String,
+    provider: SessionProviderKind
+  ) async throws {}
 }
 
 struct GitHubReviewSessionAssociation:
@@ -22,6 +33,8 @@ struct GitHubReviewSessionAssociation:
   var pendingID: String?
   var sessionID: String?
   var projectPath: String
+  var pullRequestAuthorLogin: String?
+  var launchKind: String?
   var createdAt: Date
   var updatedAt: Date
 
@@ -34,6 +47,8 @@ struct GitHubReviewSessionAssociation:
     pendingID: UUID?,
     sessionID: String?,
     projectPath: String,
+    pullRequestAuthorLogin: String? = nil,
+    launchKind: String? = nil,
     createdAt: Date = .now,
     updatedAt: Date = .now
   ) {
@@ -43,6 +58,8 @@ struct GitHubReviewSessionAssociation:
     self.pendingID = pendingID?.uuidString
     self.sessionID = sessionID
     self.projectPath = projectPath
+    self.pullRequestAuthorLogin = pullRequestAuthorLogin
+    self.launchKind = launchKind
     self.createdAt = createdAt
     self.updatedAt = updatedAt
   }

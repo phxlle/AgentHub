@@ -4,21 +4,57 @@ import SwiftUI
 struct SessionSidebarPresentation: Equatable {
   let title: String
   let context: String
-  let linkedPullRequest: GitHubPullRequestURLReference?
+  let linkedPullRequests: [GitHubPullRequestURLReference]
+  let sessionOrigin: SidebarSessionOrigin
+  let reviewAuthorLogin: String?
+
+  var linkedPullRequest: GitHubPullRequestURLReference? {
+    linkedPullRequests.last
+  }
+
+  var reviewBadgeText: String? {
+    SidebarSessionClassification(
+      origin: sessionOrigin,
+      reviewAuthorLogin: reviewAuthorLogin
+    ).reviewBadgeText
+  }
+
+  var authorPrefixedContext: String {
+    guard sessionOrigin == .prReview, let reviewAuthorLogin else { return context }
+    return context.isEmpty ? "@\(reviewAuthorLogin)" : "@\(reviewAuthorLogin) · \(context)"
+  }
 
   init(
     session: CLISession,
     customName: String?,
-    linkedPullRequests: [GitHubPullRequestURLReference]
+    linkedPullRequests: [GitHubPullRequestURLReference],
+    sessionOrigin: SidebarSessionOrigin? = nil,
+    reviewAuthorLogin: String? = nil
   ) {
     let cleanedCustomName = Self.cleaned(customName)
     let branch = Self.cleaned(session.branchName)
     let meaningfulBranch = branch.flatMap { Self.isDefaultBranch($0) ? nil : $0 }
-    let pullRequest = linkedPullRequests.last
-    linkedPullRequest = pullRequest
+    var uniquePRs: [GitHubPullRequestURLReference] = []
+    var seenKeys: Set<String> = []
+    for reference in linkedPullRequests {
+      let key = "\(reference.owner.lowercased())/\(reference.repository.lowercased())#\(reference.number)"
+      if seenKeys.insert(key).inserted {
+        uniquePRs.append(reference)
+      }
+    }
+    self.linkedPullRequests = uniquePRs
+    let pullRequest = uniquePRs.last
+    let resolvedOrigin = sessionOrigin ?? (pullRequest == nil ? .ownWork : .prReview)
+    self.sessionOrigin = resolvedOrigin
+    self.reviewAuthorLogin = Self.cleaned(reviewAuthorLogin)
+
+    let sortedNumbers = uniquePRs.map(\.number).sorted()
+    let shortNumbers = Self.formattedNumbers(sortedNumbers)
 
     if let cleanedCustomName {
       title = cleanedCustomName
+    } else if uniquePRs.count > 1 {
+      title = "\(uniquePRs.count) PRs (\(shortNumbers))"
     } else if let pullRequest {
       title = "PR #\(pullRequest.number)"
     } else if let meaningfulBranch {
@@ -32,8 +68,18 @@ struct SessionSidebarPresentation: Equatable {
     }
 
     var contextParts: [String] = []
-    if let pullRequest {
-      contextParts.append("Reviewing PR #\(pullRequest.number)")
+    if uniquePRs.count > 1 {
+      contextParts.append(
+        resolvedOrigin == .prReview
+          ? "Reviewing \(uniquePRs.count) PRs (\(shortNumbers))"
+          : "\(uniquePRs.count) PRs (\(shortNumbers))"
+      )
+    } else if let pullRequest {
+      contextParts.append(
+        resolvedOrigin == .prReview
+          ? "Reviewing PR #\(pullRequest.number)"
+          : "PR #\(pullRequest.number)"
+      )
       contextParts.append("\(pullRequest.owner)/\(pullRequest.repository)")
     } else if !session.projectName.isEmpty {
       contextParts.append(session.projectName)
@@ -44,6 +90,11 @@ struct SessionSidebarPresentation: Equatable {
       contextParts.append(displayBranch)
     }
     context = contextParts.joined(separator: " · ")
+  }
+
+  private static func formattedNumbers(_ numbers: [Int]) -> String {
+    let preview = numbers.prefix(3).map { "#\($0)" }.joined(separator: ", ")
+    return numbers.count > 3 ? "\(preview) +\(numbers.count - 3)" : preview
   }
 
   private static func cleaned(_ value: String?) -> String? {
@@ -68,6 +119,9 @@ struct CollapsibleSessionRow: View {
   let customName: String?
   let sessionStatus: SessionStatus?
   var linkedPullRequests: [GitHubPullRequestURLReference] = []
+  var sessionOrigin: SidebarSessionOrigin = .ownWork
+  var reviewAuthorLogin: String? = nil
+  var showOriginBadgeInTitleRow: Bool = true
   let colorScheme: ColorScheme
   let isPinned: Bool
   let onPin: (() -> Void)?
@@ -88,7 +142,9 @@ struct CollapsibleSessionRow: View {
     SessionSidebarPresentation(
       session: session,
       customName: customName,
-      linkedPullRequests: linkedPullRequests
+      linkedPullRequests: linkedPullRequests,
+      sessionOrigin: sessionOrigin,
+      reviewAuthorLogin: reviewAuthorLogin
     )
   }
 
@@ -174,6 +230,25 @@ struct CollapsibleSessionRow: View {
 
           Spacer(minLength: 4)
 
+          if showOriginBadgeInTitleRow, let reviewBadgeText = presentation.reviewBadgeText {
+            Label(reviewBadgeText, systemImage: "arrow.triangle.pull")
+              .font(.geist(size: 10, weight: .medium))
+              .foregroundStyle(isPrimary ? .white : .blue)
+              .lineLimit(1)
+              .fixedSize(horizontal: true, vertical: false)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 2)
+              .background(
+                Capsule()
+                  .fill(
+                    isPrimary
+                      ? Color.white.opacity(0.18)
+                      : Color.blue.opacity(colorScheme == .dark ? 0.16 : 0.10)
+                  )
+              )
+              .help("Pull request review session")
+          }
+
           if let onArchive {
             SessionRowArchiveButton(
               isVisible: isRowHovered, isPending: isPending, action: onArchive)
@@ -181,18 +256,22 @@ struct CollapsibleSessionRow: View {
         }
 
         // Row 2: repository, pull request and branch context, followed by live state.
+        let displayContext =
+          (!showOriginBadgeInTitleRow && presentation.sessionOrigin == .prReview)
+          ? presentation.authorPrefixedContext
+          : presentation.context
         HStack(spacing: 6) {
-          if !presentation.context.isEmpty {
+          if !displayContext.isEmpty {
             if presentation.linkedPullRequest != nil {
-              Label(presentation.context, systemImage: "arrow.triangle.pull")
+              Label(displayContext, systemImage: "arrow.triangle.pull")
                 .font(.secondarySmall)
                 .foregroundColor(.blue.opacity(0.9))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .layoutPriority(1)
-                .help(presentation.context)
+                .help(displayContext)
             } else {
-              Text(presentation.context)
+              Text(displayContext)
                 .font(.secondarySmall)
                 .foregroundColor(.secondary.opacity(0.8))
                 .lineLimit(1)

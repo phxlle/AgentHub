@@ -13,6 +13,7 @@ struct SessionManagementActionsModifier: ViewModifier {
   @Environment(\.agentHub) private var agentHub
   @State private var isNamingSession = false
   @State private var isCreatingWorkflow = false
+  @State private var isLinkingPullRequests = false
 
   func body(content: Content) -> some View {
     content
@@ -54,6 +55,44 @@ struct SessionManagementActionsModifier: ViewModifier {
           }
 
           Divider()
+
+          if agentHub != nil {
+            Button("Link Pull Requests…", systemImage: "arrow.triangle.pull") {
+              isLinkingPullRequests = true
+            }
+
+            Menu("Sidebar Group", systemImage: "line.3.horizontal.decrease.circle") {
+              Button {
+                agentHub?.setSessionOriginOverride(.ownWork, for: sidebarItemID)
+              } label: {
+                Label(
+                  "My Work",
+                  systemImage: currentOriginOverride == .ownWork ? "checkmark" : "person.fill"
+                )
+              }
+
+              Button {
+                agentHub?.setSessionOriginOverride(.prReview, for: sidebarItemID)
+              } label: {
+                Label(
+                  "PR Reviews",
+                  systemImage: currentOriginOverride == .prReview
+                    ? "checkmark" : "arrow.triangle.pull"
+                )
+              }
+
+              Divider()
+
+              Button {
+                agentHub?.setSessionOriginOverride(nil, for: sidebarItemID)
+              } label: {
+                Label(
+                  "Automatic",
+                  systemImage: currentOriginOverride == nil ? "checkmark" : "sparkles"
+                )
+              }
+            }
+          }
 
           Menu("Add to Workflow", systemImage: "rectangle.stack.badge.plus") {
             if workflowDestinations.isEmpty {
@@ -99,6 +138,26 @@ struct SessionManagementActionsModifier: ViewModifier {
           onDismiss: { isCreatingWorkflow = false }
         )
       }
+      .sheet(isPresented: $isLinkingPullRequests) {
+        if let agentHub {
+          SessionLinkPullRequestsSheet(
+            session: session,
+            providerKind: providerKind,
+            customName: customName,
+            detectedPullRequestReferences: sessionsViewModel?.pullRequestReferences(for: session.id) ?? [],
+            reviewsViewModel: agentHub.gitHubReviewsViewModel,
+            onDismiss: { isLinkingPullRequests = false }
+          )
+        }
+      }
+  }
+
+  private var sidebarItemID: String {
+    SidebarSessionItemID.monitored(provider: providerKind, sessionId: session.id)
+  }
+
+  private var currentOriginOverride: SidebarSessionOrigin? {
+    agentHub?.sessionOriginOverride(for: sidebarItemID)
   }
 
   private var sessionsViewModel: CLISessionsViewModel? {

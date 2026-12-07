@@ -10,10 +10,20 @@ import Observation
 @MainActor
 @Observable
 public final class GitHubReviewsViewModel {
+  public enum OwnershipFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case toReview = "To Review"
+    case myPRs = "My PRs"
+
+    public var id: String { rawValue }
+  }
+
   private enum DefaultsKey {
     static let projectID = "agenthub.reviews.github-project-id"
     static let viewID = "agenthub.reviews.github-project-view-id"
     static let cache = "agenthub.reviews.github-project-cache-v1"
+    static let viewerLogin = "agenthub.reviews.github-viewer-login"
+    static let suppressedSessionLinks = "agenthub.reviews.suppressed-session-links.v1"
   }
 
   private struct CachedReviewQueue: Codable {
@@ -33,19 +43,37 @@ public final class GitHubReviewsViewModel {
   private var didLoadSessionAssociations = false
   private var didAttemptLegacySessionRecovery = false
   private var refreshGeneration = 0
-  private var cachedQueues: [String: CachedReviewQueue] = [:]
+  private var cachedQueues: [String: CachedReviewQueue] = [:] {
+    didSet {
+      knownPullRequestsByURLCache = nil
+      knownPullRequestsByIDCache = nil
+    }
+  }
   private var reviewSessionLaunchesByPullRequestID: [String: [GitHubReviewSessionLaunch]] = [:] {
-    didSet { linkedReferencesCache = [:] }
+    didSet {
+      linkedReferencesCache = [:]
+      reviewLaunchesCache = [:]
+    }
   }
   /// Every session card reads this on each render; with hundreds of launches the
   /// sort + URL parsing showed up in profiles. Rebuilt only when launches change.
   @ObservationIgnored private var linkedReferencesCache:
     [SessionProviderKind: [String: [GitHubPullRequestURLReference]]] = [:]
+  @ObservationIgnored private var reviewLaunchesCache:
+    [SessionProviderKind: [String: GitHubReviewSessionLaunch]] = [:]
+  @ObservationIgnored private var knownPullRequestsByURLCache: [String: GitHubProjectPullRequest]?
+  @ObservationIgnored private var knownPullRequestsByIDCache: [String: GitHubProjectPullRequest]?
+  private var suppressedSessionLinksByPullRequestID: [String: Set<String>] = [:]
 
   public private(set) var projects: [GitHubReviewProject] = []
   public private(set) var selectedProjectID: String?
   public private(set) var selectedViewID: String?
-  public private(set) var pullRequests: [GitHubProjectPullRequest] = []
+  public private(set) var pullRequests: [GitHubProjectPullRequest] = [] {
+    didSet {
+      knownPullRequestsByURLCache = nil
+      knownPullRequestsByIDCache = nil
+    }
+  }
   public private(set) var isLoadingProjects = false
   public private(set) var isLoadingPullRequests = false
   public private(set) var isShowingCachedPullRequests = false
@@ -57,6 +85,7 @@ public final class GitHubReviewsViewModel {
   // Table state lives here, not in the view: the Reviews view is rebuilt every
   // time the user comes back from a session, and @State would reset the order.
   public var searchText = ""
+  public var ownershipFilter: OwnershipFilter = .all
   var tableSortOrder = GitHubReviewTableRow.suggestedSortOrder
   public var selectedPullRequestID: String? {
     didSet {
@@ -131,6 +160,10 @@ public final class GitHubReviewsViewModel {
     defaults = userDefaults
     selectedProjectID = userDefaults.string(forKey: DefaultsKey.projectID)
     selectedViewID = userDefaults.string(forKey: DefaultsKey.viewID)
+    let savedViewerLogin = userDefaults.string(forKey: DefaultsKey.viewerLogin)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    viewerLogin = savedViewerLogin?.isEmpty == false ? savedViewerLogin : nil
+    restoreSuppressedSessionLinks()
     restoreCache()
   }
 
@@ -179,7 +212,12 @@ public final class GitHubReviewsViewModel {
     await loadSessionAssociations()
     async let login = service.viewerLogin()
     await loadProjects()
-    viewerLogin = await login
+    if let fetchedLogin = (await login)?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !fetchedLogin.isEmpty
+    {
+      viewerLogin = fetchedLogin
+      defaults.set(fetchedLogin, forKey: DefaultsKey.viewerLogin)
+    }
   }
 
   /// Whether `pullRequest` is yours. Unknown login → nil, so callers can refuse to guess.
@@ -219,6 +257,14 @@ public final class GitHubReviewsViewModel {
     guard !didLoadSessionAssociations else { return }
     didLoadSessionAssociations = true
     await restoreReviewSessionLaunches()
+    if viewerLogin == nil,
+      let fetchedLogin = (await service.viewerLogin())?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+      !fetchedLogin.isEmpty
+    {
+      viewerLogin = fetchedLogin
+      defaults.set(fetchedLogin, forKey: DefaultsKey.viewerLogin)
+    }
   }
 
   public func reloadProjects() async {
@@ -297,23 +343,166 @@ public final class GitHubReviewsViewModel {
     errorMessage = message
   }
 
-  public func registerReviewLaunch(
+  func registerReviewLaunch(
     for pullRequest: GitHubProjectPullRequest,
     provider: SessionProviderKind,
     pendingID: UUID,
     projectPath: String,
+    launchKind: GitHubPromptTemplate.BuiltInKind? = nil,
     launchedAt: Date = Date()
   ) async {
+    let itemID = SidebarSessionItemID.pending(provider: provider, pendingId: pendingID)
+    clearSuppressedItemID(itemID, for: pullRequest.id)
     let launch = GitHubReviewSessionLaunch(
       pullRequestID: pullRequest.id,
       pullRequestURL: pullRequest.url,
       provider: provider,
       pendingID: pendingID,
       projectPath: projectPath,
+      pullRequestAuthorLogin: pullRequest.authorLogin,
+      launchKind: launchKind,
       launchedAt: launchedAt
     )
     upsert(launch)
     await persist(launch)
+  }
+
+  func registerCombinedReviewLaunch(
+    for pullRequests: [GitHubProjectPullRequest],
+    provider: SessionProviderKind,
+    pendingID: UUID,
+    projectPath: String,
+    launchKind: GitHubPromptTemplate.BuiltInKind? = .independentReview,
+    launchedAt: Date = Date()
+  ) async {
+    for pullRequest in pullRequests {
+      await registerReviewLaunch(
+        for: pullRequest,
+        provider: provider,
+        pendingID: pendingID,
+        projectPath: projectPath,
+        launchKind: launchKind,
+        launchedAt: launchedAt
+      )
+    }
+  }
+
+  func suppressedItemIDs(for pullRequestID: String) -> Set<String> {
+    suppressedSessionLinksByPullRequestID[pullRequestID] ?? []
+  }
+
+  func suppressedPullRequestURLs(for itemID: String) -> Set<String> {
+    let knownByID = knownPullRequestsByID()
+    var urls: Set<String> = []
+    for (pullRequestID, itemIDs) in suppressedSessionLinksByPullRequestID
+    where itemIDs.contains(itemID) {
+      if let url = knownByID[pullRequestID]?.url {
+        urls.insert(url.lowercased())
+      } else if let url = reviewSessionLaunchesByPullRequestID[pullRequestID]?.first?.pullRequestURL {
+        urls.insert(url.lowercased())
+      }
+    }
+    return urls
+  }
+
+  func linkSession(
+    _ session: CLISession,
+    provider: SessionProviderKind,
+    to pullRequests: [GitHubProjectPullRequest],
+    launchedAt: Date = Date()
+  ) async {
+    let itemID = SidebarSessionItemID.monitored(provider: provider, sessionId: session.id)
+    for pullRequest in pullRequests {
+      clearSuppressedItemID(itemID, for: pullRequest.id)
+      let launchKind: GitHubPromptTemplate.BuiltInKind? =
+        isOwnPullRequest(pullRequest) == true ? nil : .independentReview
+      let launch = GitHubReviewSessionLaunch(
+        pullRequestID: pullRequest.id,
+        pullRequestURL: pullRequest.url,
+        provider: provider,
+        pendingID: nil,
+        sessionID: session.id,
+        projectPath: session.projectPath,
+        pullRequestAuthorLogin: pullRequest.authorLogin,
+        launchKind: launchKind,
+        launchedAt: launchedAt
+      )
+      upsert(launch)
+      await persist(launch)
+    }
+  }
+
+  func unlinkSession(
+    itemID: String,
+    provider: SessionProviderKind,
+    from pullRequest: GitHubProjectPullRequest
+  ) async {
+    var launches = reviewSessionLaunchesByPullRequestID[pullRequest.id] ?? []
+    let hadStoredLaunch = launches.contains { launch in
+      guard launch.provider == provider else { return false }
+      if let sessionID = launch.sessionID {
+        return SidebarSessionItemID.monitored(provider: provider, sessionId: sessionID) == itemID
+      }
+      if let pendingID = launch.pendingID {
+        return SidebarSessionItemID.pending(provider: provider, pendingId: pendingID) == itemID
+      }
+      return false
+    }
+    launches.removeAll { launch in
+      guard launch.provider == provider else { return false }
+      if let sessionID = launch.sessionID {
+        return SidebarSessionItemID.monitored(provider: provider, sessionId: sessionID) == itemID
+      }
+      if let pendingID = launch.pendingID {
+        return SidebarSessionItemID.pending(provider: provider, pendingId: pendingID) == itemID
+      }
+      return false
+    }
+    if launches.isEmpty {
+      reviewSessionLaunchesByPullRequestID.removeValue(forKey: pullRequest.id)
+    } else {
+      reviewSessionLaunchesByPullRequestID[pullRequest.id] = launches
+    }
+
+    if hadStoredLaunch, let sessionStore {
+      do {
+        try await sessionStore.deleteGitHubReviewSessionAssociation(
+          pullRequestID: pullRequest.id,
+          provider: provider
+        )
+        sessionLinkErrorMessage = nil
+      } catch {
+        sessionLinkErrorMessage =
+          "Could not remove the review session link: \(error.localizedDescription)"
+      }
+    }
+
+    suppressedSessionLinksByPullRequestID[pullRequest.id, default: []].insert(itemID)
+    persistSuppressedSessionLinks()
+  }
+
+  func setLinkedPullRequests(
+    _ selectedPullRequests: [GitHubProjectPullRequest],
+    forSession session: CLISession,
+    provider: SessionProviderKind,
+    currentlyLinkedPullRequests: [GitHubProjectPullRequest]
+  ) async {
+    let itemID = SidebarSessionItemID.monitored(provider: provider, sessionId: session.id)
+    let selectedIDs = Set(selectedPullRequests.map(\.id))
+
+    let toLink = selectedPullRequests.filter { pullRequest in
+      let hasExplicitLaunch = (reviewSessionLaunchesByPullRequestID[pullRequest.id] ?? []).contains {
+        $0.provider == provider && $0.sessionID == session.id
+      }
+      return !hasExplicitLaunch
+    }
+    if !toLink.isEmpty {
+      await linkSession(session, provider: provider, to: toLink)
+    }
+
+    for pullRequest in currentlyLinkedPullRequests where !selectedIDs.contains(pullRequest.id) {
+      await unlinkSession(itemID: itemID, provider: provider, from: pullRequest)
+    }
   }
 
   public func resolveReviewLaunches(
@@ -367,6 +556,8 @@ public final class GitHubReviewsViewModel {
         pendingID: nil,
         sessionID: result.id,
         projectPath: result.projectPath,
+        pullRequestAuthorLogin: pullRequest.authorLogin,
+        launchKind: .independentReview,
         launchedAt: result.lastActivityAt
       )
       upsert(launch)
@@ -385,16 +576,46 @@ public final class GitHubReviewsViewModel {
   }
 
   func linkedSessionTitles(provider: SessionProviderKind) -> [String: String] {
-    let titlesByPullRequestID = Dictionary(
-      uniqueKeysWithValues: pullRequests.map { ($0.id, $0.title) }
-    )
-    var titles: [String: String] = [:]
+    let pullRequestsByID = knownPullRequestsByID()
+    var pullRequestsBySessionID: [String: [GitHubProjectPullRequest]] = [:]
     for (pullRequestID, launches) in reviewSessionLaunchesByPullRequestID {
-      guard let title = titlesByPullRequestID[pullRequestID] else { continue }
+      guard let pullRequest = pullRequestsByID[pullRequestID] else { continue }
       for launch in launches where launch.provider == provider {
-        if let sessionID = launch.sessionID {
-          titles[sessionID] = title
+        guard let sessionID = launch.sessionID else { continue }
+        if pullRequestsBySessionID[sessionID]?.contains(where: { $0.id == pullRequest.id }) != true {
+          pullRequestsBySessionID[sessionID, default: []].append(pullRequest)
         }
+      }
+    }
+
+    var titles: [String: String] = [:]
+    for (sessionID, linkedPRs) in pullRequestsBySessionID {
+      let sorted = linkedPRs.sorted {
+        if $0.number != $1.number { return $0.number < $1.number }
+        return $0.id < $1.id
+      }
+      guard !sorted.isEmpty else { continue }
+      if sorted.count == 1 {
+        titles[sessionID] = sorted[0].title
+        continue
+      }
+
+      var keyCounts: [String: Int] = [:]
+      for pullRequest in sorted {
+        for key in GitHubReviewSessionLinker.ticketKeys(inTitle: pullRequest.title) {
+          keyCounts[key, default: 0] += 1
+        }
+      }
+      let dominantKey = keyCounts.max { lhs, rhs in
+        if lhs.value != rhs.value { return lhs.value < rhs.value }
+        return lhs.key > rhs.key
+      }
+      if let dominantKey, dominantKey.value > sorted.count / 2 {
+        titles[sessionID] = "\(dominantKey.key) (\(sorted.count) PRs)"
+      } else {
+        let preview = sorted.prefix(3).map { "#\($0.number)" }.joined(separator: ", ")
+        let suffix = sorted.count > 3 ? " +\(sorted.count - 3)" : ""
+        titles[sessionID] = "Review \(sorted.count) PRs (\(preview)\(suffix))"
       }
     }
     return titles
@@ -407,10 +628,7 @@ public final class GitHubReviewsViewModel {
     _ = reviewSessionLaunchesByPullRequestID.count
     if let cached = linkedReferencesCache[provider] { return cached }
     var referencesByItemID: [String: [GitHubPullRequestURLReference]] = [:]
-    let launches = reviewSessionLaunchesByPullRequestID.values
-      .flatMap { $0 }
-      .filter { $0.provider == provider }
-      .sorted { $0.launchedAt < $1.launchedAt }
+    let launches = sortedLaunches(for: provider)
 
     for launch in launches {
       guard let reference = GitHubPullRequestURLReference(urlString: launch.pullRequestURL) else {
@@ -432,6 +650,78 @@ public final class GitHubReviewsViewModel {
     }
     linkedReferencesCache[provider] = referencesByItemID
     return referencesByItemID
+  }
+
+  func reviewLaunchesByItemID(
+    provider: SessionProviderKind
+  ) -> [String: GitHubReviewSessionLaunch] {
+    _ = reviewSessionLaunchesByPullRequestID.count
+    if let cached = reviewLaunchesCache[provider] { return cached }
+    var launchesByItemID: [String: GitHubReviewSessionLaunch] = [:]
+    let launches = sortedLaunches(for: provider)
+
+    for launch in launches {
+      let itemID: String
+      if let sessionID = launch.sessionID {
+        itemID = SidebarSessionItemID.monitored(provider: provider, sessionId: sessionID)
+      } else if let pendingID = launch.pendingID {
+        itemID = SidebarSessionItemID.pending(provider: provider, pendingId: pendingID)
+      } else {
+        continue
+      }
+      launchesByItemID[itemID] = launch
+    }
+    reviewLaunchesCache[provider] = launchesByItemID
+    return launchesByItemID
+  }
+
+  private func sortedLaunches(for provider: SessionProviderKind) -> [GitHubReviewSessionLaunch] {
+    reviewSessionLaunchesByPullRequestID.values
+      .flatMap { $0 }
+      .filter { $0.provider == provider }
+      .sorted { lhs, rhs in
+        if lhs.launchedAt != rhs.launchedAt {
+          return lhs.launchedAt < rhs.launchedAt
+        }
+        let lhsNumber = GitHubPullRequestURLReference(urlString: lhs.pullRequestURL)?.number ?? .max
+        let rhsNumber = GitHubPullRequestURLReference(urlString: rhs.pullRequestURL)?.number ?? .max
+        if lhsNumber != rhsNumber {
+          return lhsNumber < rhsNumber
+        }
+        return lhs.pullRequestURL < rhs.pullRequestURL
+      }
+  }
+
+  func knownPullRequestsByURL() -> [String: GitHubProjectPullRequest] {
+    _ = pullRequests.count
+    if let cached = knownPullRequestsByURLCache { return cached }
+    var byURL: [String: GitHubProjectPullRequest] = [:]
+    for queue in cachedQueues.values {
+      for pullRequest in queue.pullRequests {
+        byURL[pullRequest.url.lowercased()] = pullRequest
+      }
+    }
+    for pullRequest in pullRequests {
+      byURL[pullRequest.url.lowercased()] = pullRequest
+    }
+    knownPullRequestsByURLCache = byURL
+    return byURL
+  }
+
+  func knownPullRequestsByID() -> [String: GitHubProjectPullRequest] {
+    _ = pullRequests.count
+    if let cached = knownPullRequestsByIDCache { return cached }
+    var byID: [String: GitHubProjectPullRequest] = [:]
+    for queue in cachedQueues.values {
+      for pullRequest in queue.pullRequests {
+        byID[pullRequest.id] = pullRequest
+      }
+    }
+    for pullRequest in pullRequests {
+      byID[pullRequest.id] = pullRequest
+    }
+    knownPullRequestsByIDCache = byID
+    return byID
   }
 
   private func upsert(_ launch: GitHubReviewSessionLaunch) {
@@ -587,6 +877,32 @@ public final class GitHubReviewsViewModel {
     let cache = ReviewCache(projects: projects, queues: cachedQueues)
     guard let data = try? JSONEncoder().encode(cache) else { return }
     defaults.set(data, forKey: DefaultsKey.cache)
+  }
+
+  private func clearSuppressedItemID(_ itemID: String, for pullRequestID: String) {
+    guard var suppressed = suppressedSessionLinksByPullRequestID[pullRequestID],
+      suppressed.remove(itemID) != nil
+    else { return }
+    if suppressed.isEmpty {
+      suppressedSessionLinksByPullRequestID.removeValue(forKey: pullRequestID)
+    } else {
+      suppressedSessionLinksByPullRequestID[pullRequestID] = suppressed
+    }
+    persistSuppressedSessionLinks()
+  }
+
+  private func restoreSuppressedSessionLinks() {
+    guard
+      let raw = defaults.dictionary(forKey: DefaultsKey.suppressedSessionLinks) as? [String: [String]]
+    else { return }
+    suppressedSessionLinksByPullRequestID = raw.mapValues(Set.init)
+  }
+
+  private func persistSuppressedSessionLinks() {
+    let raw = suppressedSessionLinksByPullRequestID
+      .filter { !$0.value.isEmpty }
+      .mapValues { Array($0).sorted() }
+    defaults.set(raw, forKey: DefaultsKey.suppressedSessionLinks)
   }
 
   private func cacheKey(projectID: String, viewID: String) -> String {

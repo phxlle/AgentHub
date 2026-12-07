@@ -469,6 +469,75 @@ struct SidebarSessionOrderingTests {
     #expect(
       SidebarSessionOrdering.nextID(in: ids, currentID: "first", direction: .backward) == "third")
   }
+
+  // MARK: - Origin split grouping
+
+  @Test("Origin split keeps attention first, then My Work before PR Reviews in Status mode")
+  func originSplitOrdersAttentionThenMyWorkThenPRReviewsInStatusMode() {
+    let items = [
+      item("pr-attention", timestamp: 100, status: .awaitingApproval(tool: "Bash"), origin: .prReview),
+      item("pr-pinned", timestamp: 200, status: .waitingForUser, isPinned: true, origin: .prReview),
+      item("pr-idle", timestamp: 600, status: .idle, origin: .prReview),
+      item("my-ready", timestamp: 400, status: .waitingForUser, origin: .ownWork),
+      item("my-pinned", timestamp: 50, status: .idle, isPinned: true, origin: .ownWork),
+      item("my-working", timestamp: 300, status: .thinking, origin: .ownWork),
+    ]
+
+    let ids = splitFlattenedIDs(items, groupMode: .status)
+
+    #expect(ids == ["pr-attention", "my-pinned", "my-working", "my-ready", "pr-pinned", "pr-idle"])
+  }
+
+  @Test("Origin split orders My Work before PR Reviews in Repo mode")
+  func originSplitOrdersMyWorkBeforePRReviewsInRepoMode() {
+    let repoA = SelectedRepository(path: "/tmp/RepoA")
+    let repoB = SelectedRepository(path: "/tmp/RepoB")
+    let items = [
+      item("pr-b", projectPath: "/tmp/RepoB", timestamp: 500, origin: .prReview),
+      item("my-a", projectPath: "/tmp/RepoA", timestamp: 100, origin: .ownWork),
+      item("my-b", projectPath: "/tmp/RepoB", timestamp: 200, origin: .ownWork),
+    ]
+
+    let ids = splitFlattenedIDs(items, repositories: [repoA, repoB], groupMode: .repo)
+
+    #expect(ids == ["my-a", "my-b", "pr-b"])
+  }
+
+  @Test("Collapsing one origin section skips only that origin in navigation order")
+  func collapsingOriginSkipsOnlyThatOrigin() {
+    let items = [
+      item("my-work", timestamp: 300, status: .waitingForUser, origin: .ownWork),
+      item("pr-review", timestamp: 400, status: .waitingForUser, origin: .prReview),
+    ]
+
+    #expect(
+      splitFlattenedIDs(items, groupMode: .status, collapsedOriginGroups: [.ownWork])
+        == ["pr-review"]
+    )
+    #expect(
+      splitFlattenedIDs(items, groupMode: .status, collapsedOriginGroups: [.prReview])
+        == ["my-work"]
+    )
+  }
+
+  @Test("Collapsing status or pinned inside PR Reviews does not affect My Work")
+  func originScopedCollapseStateIsIndependent() {
+    let items = [
+      item("my-pinned", timestamp: 100, isPinned: true, origin: .ownWork),
+      item("my-idle", timestamp: 200, status: .idle, origin: .ownWork),
+      item("pr-pinned", timestamp: 300, isPinned: true, origin: .prReview),
+      item("pr-idle", timestamp: 400, status: .idle, origin: .prReview),
+    ]
+
+    let ids = splitFlattenedIDs(
+      items,
+      groupMode: .status,
+      collapsedPinnedOrigins: [.prReview],
+      collapsedScopedStatusGroups: [ScopedStatusGroupKey(origin: .prReview, category: .idle)]
+    )
+
+    #expect(ids == ["my-pinned", "my-idle"])
+  }
 }
 
 private func workflowComparison() -> WorkflowSessionComparisonRequest {
@@ -493,6 +562,7 @@ private struct SidebarTestItem {
   let timestamp: Date
   let status: SessionStatus?
   let isPinned: Bool
+  let origin: SidebarSessionOrigin
 }
 
 private func item(
@@ -500,14 +570,16 @@ private func item(
   projectPath: String = "/tmp/Repo",
   timestamp: TimeInterval,
   status: SessionStatus? = nil,
-  isPinned: Bool = false
+  isPinned: Bool = false,
+  origin: SidebarSessionOrigin = .ownWork
 ) -> SidebarTestItem {
   SidebarTestItem(
     id: id,
     projectPath: projectPath,
     timestamp: Date(timeIntervalSince1970: timestamp),
     status: status,
-    isPinned: isPinned
+    isPinned: isPinned,
+    origin: origin
   )
 }
 
@@ -537,6 +609,37 @@ private func flattenedIDs(
     timestamp: { $0.timestamp },
     id: { $0.id },
     manualOrder: { manualOrder[$0.id] }
+  )
+  .map(\.id)
+}
+
+private func splitFlattenedIDs(
+  _ items: [SidebarTestItem],
+  repositories: [SelectedRepository] = [SelectedRepository(path: "/tmp/Repo")],
+  groupMode: SidebarGroupMode,
+  collapsedOriginGroups: Set<SidebarSessionOrigin> = [],
+  collapsedPinnedOrigins: Set<SidebarSessionOrigin> = [],
+  collapsedScopedProjectGroups: Set<ScopedProjectGroupKey> = [],
+  collapsedScopedStatusGroups: Set<ScopedStatusGroupKey> = []
+) -> [String] {
+  SidebarSessionOrdering.flattenedItems(
+    from: items,
+    repositories: repositories,
+    groupMode: groupMode,
+    worktreeDisplayMode: .parent,
+    splitByOrigin: true,
+    origin: { $0.origin },
+    collapsedOriginGroups: collapsedOriginGroups,
+    collapsedPinnedOrigins: collapsedPinnedOrigins,
+    collapsedScopedProjectGroups: collapsedScopedProjectGroups,
+    collapsedScopedStatusGroups: collapsedScopedStatusGroups,
+    isAttentionSectionCollapsed: false,
+    isPinnedSectionCollapsed: false,
+    isPinned: { $0.isPinned },
+    projectPath: { $0.projectPath },
+    status: { $0.status },
+    timestamp: { $0.timestamp },
+    id: { $0.id }
   )
   .map(\.id)
 }

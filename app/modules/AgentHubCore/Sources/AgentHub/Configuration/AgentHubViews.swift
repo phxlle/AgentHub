@@ -109,6 +109,14 @@ public struct AgentHubOperationsView: View {
                   agentHub: agentHub
                 )
               },
+              onReviewChain: { pullRequests, chainTitle, provider in
+                await startCombinedReview(
+                  pullRequests,
+                  chainTitle: chainTitle,
+                  provider: provider,
+                  agentHub: agentHub
+                )
+              },
               onOpenSession: { link in
                 openReviewSession(link, agentHub: agentHub)
               }
@@ -298,7 +306,78 @@ public struct AgentHubOperationsView: View {
       for: pullRequest,
       provider: provider,
       pendingID: pendingID,
-      projectPath: normalizedPath
+      projectPath: normalizedPath,
+      launchKind: template.builtInKind
+    )
+    await agentHub.gitHubReviewsViewModel.resolveReviewLaunches(
+      sessionsViewModel.resolvedPendingSessionHistory,
+      provider: provider
+    )
+    applyReviewSessionTitles(provider: provider, agentHub: agentHub)
+  }
+
+  private func startCombinedReview(
+    _ pullRequests: [GitHubProjectPullRequest],
+    chainTitle: String?,
+    provider: SessionProviderKind,
+    agentHub: AgentHubProvider
+  ) async {
+    guard !pullRequests.isEmpty,
+      let project = agentHub.gitHubReviewsViewModel.selectedProject,
+      let view = agentHub.gitHubReviewsViewModel.selectedView
+    else { return }
+
+    let repositories = Self.allSelectedRepositories(agentHub)
+    let matchedPath = pullRequests.lazy.compactMap { pullRequest in
+      localRepositoryPath(named: pullRequest.repositoryName, repositories: repositories)
+    }.first ?? repositories.first?.path
+
+    guard let repositoryPath = matchedPath else {
+      agentHub.gitHubReviewsViewModel.presentLaunchError(
+        "No local checkout found for \(pullRequests.map(\.repositoryNameWithOwner).joined(separator: ", ")). Add a repository in Sessions first."
+      )
+      return
+    }
+
+    let sessionsViewModel = agentHub.sessionsViewModel(for: provider)
+    let normalizedPath = WorktreeModuleResolver.normalizedDirectoryPath(repositoryPath)
+    let targetName =
+      chainTitle
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .flatMap { $0.isEmpty ? nil : $0 }
+      ?? "\(pullRequests.count) PRs"
+    let target = WorktreeBranch(
+      name: targetName,
+      path: normalizedPath,
+      isWorktree: false,
+      isExpanded: true
+    )
+    let prompt = GitHubPromptLibrary.shared.renderedCombinedReviewPrompt(
+      pullRequests: pullRequests,
+      chainTitle: chainTitle,
+      project: project,
+      view: view,
+      provider: provider
+    )
+
+    sessionsViewModel.addRepository(at: normalizedPath)
+    guard
+      let pendingID = sessionsViewModel.startAutomatedSessionInHub(
+        target,
+        initialPrompt: prompt
+      )
+    else {
+      agentHub.gitHubReviewsViewModel.presentLaunchError(
+        "Could not start the \(provider.rawValue) combined pull request review session."
+      )
+      return
+    }
+    await agentHub.gitHubReviewsViewModel.registerCombinedReviewLaunch(
+      for: pullRequests,
+      provider: provider,
+      pendingID: pendingID,
+      projectPath: normalizedPath,
+      launchKind: .independentReview
     )
     await agentHub.gitHubReviewsViewModel.resolveReviewLaunches(
       sessionsViewModel.resolvedPendingSessionHistory,
@@ -385,6 +464,9 @@ public struct AgentHubOperationsView: View {
     for (sessionID, title) in agentHub.gitHubReviewsViewModel.linkedSessionTitles(
       provider: provider
     ) {
+      let existingName = sessionsViewModel.sessionCustomNames[sessionID]?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      guard existingName?.isEmpty ?? true else { continue }
       sessionsViewModel.setCustomName(title, forSessionId: sessionID)
     }
   }

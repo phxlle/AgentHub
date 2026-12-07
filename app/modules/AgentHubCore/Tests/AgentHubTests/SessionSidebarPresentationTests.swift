@@ -88,6 +88,79 @@ struct SessionSidebarPresentationTests {
     #expect(presentation.context == "xfa-dashboard · main")
   }
 
+  @Test("Own work linked PR uses PR #N context instead of Reviewing PR #N")
+  func ownWorkLinkedPRDoesNotSayReviewing() throws {
+    let pullRequest = try #require(
+      GitHubPullRequestURLReference(
+        urlString: "https://github.com/gl-ventures/xfa-dashboard/pull/1186"
+      )
+    )
+    let session = makeSession(
+      branchName: "codex/xfa-3277-status-icon",
+      firstMessage: "Resolve review comments on my PR"
+    )
+
+    let ownPresentation = SessionSidebarPresentation(
+      session: session,
+      customName: "XFA-3277: Fix icon",
+      linkedPullRequests: [pullRequest],
+      sessionOrigin: .ownWork
+    )
+    #expect(
+      ownPresentation.context
+        == "PR #1186 · gl-ventures/xfa-dashboard · codex/xfa-3277-status-icon"
+    )
+    #expect(ownPresentation.reviewBadgeText == nil)
+
+    let reviewPresentation = SessionSidebarPresentation(
+      session: session,
+      customName: "XFA-3277: Fix icon",
+      linkedPullRequests: [pullRequest],
+      sessionOrigin: .prReview,
+      reviewAuthorLogin: "gijsvl"
+    )
+    #expect(
+      reviewPresentation.context
+        == "Reviewing PR #1186 · gl-ventures/xfa-dashboard · codex/xfa-3277-status-icon"
+    )
+    #expect(reviewPresentation.reviewBadgeText == "Review · @gijsvl")
+  }
+
+  @Test("Multi-PR presentation summarizes all linked PR numbers and prefixes author")
+  func multiPRPresentationSummarizesNumbersAndAuthor() throws {
+    let pr1 = try #require(
+      GitHubPullRequestURLReference(
+        urlString: "https://github.com/gl-ventures/xfa-statistics-service/pull/1091"
+      )
+    )
+    let pr2 = try #require(
+      GitHubPullRequestURLReference(
+        urlString: "https://github.com/gl-ventures/xfa-api/pull/1030"
+      )
+    )
+    let pr3 = try #require(
+      GitHubPullRequestURLReference(
+        urlString: "https://github.com/gl-ventures/xfa-dashboard/pull/1722"
+      )
+    )
+    let session = makeSession(
+      branchName: "main",
+      firstMessage: "Review all 3 PRs together"
+    )
+
+    let presentation = SessionSidebarPresentation(
+      session: session,
+      customName: nil,
+      linkedPullRequests: [pr1, pr2, pr3],
+      sessionOrigin: .prReview,
+      reviewAuthorLogin: "gijsvl"
+    )
+
+    #expect(presentation.title == "3 PRs (#1030, #1091, #1722)")
+    #expect(presentation.context == "Reviewing 3 PRs (#1030, #1091, #1722)")
+    #expect(presentation.authorPrefixedContext == "@gijsvl · Reviewing 3 PRs (#1030, #1091, #1722)")
+  }
+
   private func makeSession(branchName: String, firstMessage: String) -> CLISession {
     CLISession(
       id: "019fc0db-example-session",
